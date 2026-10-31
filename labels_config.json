@@ -1,0 +1,78 @@
+{
+    "static_gestures": {
+        "A": "A",
+        "B": "B",
+        "C": "C",
+        "D": "D",
+        "DD": "Đ",
+        "E": "E",
+        "G": "G",
+        "H": "H",
+        "I": "I",
+        "K": "K",
+        "L": "L",
+        "M": "M",
+        "N": "N",
+        "O": "O",
+        "P": "P",
+        "Q": "Q",
+        "R": "R",
+        "S": "S",
+        "T": "T",
+        "U": "U",
+        "V": "V",
+        "X": "X",
+        "Y": "Y",
+        "SPACE": "Dấu cách",
+        "DAU_MU": "Dấu mũ (^)",
+        "DAU_MOC": "Dấu móc",
+        "DAU_TRANG": "Dấu trăng khuyết"
+    },
+    "dynamic_settings": {
+        "min_confidence": 0.45,
+        "cooldown_frames": 12
+    },
+    "dynamic_labels": {
+        "REST": {
+            "type": "rest",
+            "name": "Trạng thái nghỉ không ký hiệu",
+            "desc": "Chuyển động tự nhiên không phải ký hiệu",
+            "samples": 80
+        },
+        "SAC": {
+            "type": "mark",
+            "name": "Dấu sắc (/)",
+            "desc": "Ngón trỏ vuốt từ dưới chếch lên trên-phải"
+        },
+        "HUYEN": {
+            "type": "mark",
+            "name": "Dấu huyền (\\)",
+            "desc": "Ngón trỏ vuốt từ trên chếch xuống dưới-phải"
+        },
+        "HOI": {
+            "type": "mark",
+            "name": "Dấu hỏi (?)",
+            "desc": "Ngón trỏ vẽ hình dấu hỏi trên không"
+        },
+        "NGA": {
+            "type": "mark",
+            "name": "Dấu ngã (~)",
+            "desc": "Ngón trỏ vẽ nét lượn sóng từ trái sang phải"
+        },
+        "NANG": {
+            "type": "mark",
+            "name": "Dấu nặng (.)",
+            "desc": "Ngón trỏ nhấn chấm nhanh dứt khoát một điểm xuống dưới"
+        },
+        "CHAM": {
+            "type": "mark",
+            "name": "Dấu chấm câu (.)",
+            "desc": "Ngón trỏ chấm xuống rồi giữ yên"
+        },
+        "PHAY": {
+            "type": "mark",
+            "name": "Dấu phẩy (,)",
+            "desc": "Ngón trỏ kéo một nét ngắn chếch xuống"
+        }
+    }
+}

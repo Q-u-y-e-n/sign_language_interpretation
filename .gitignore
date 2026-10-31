@@ -1,0 +1,20 @@
+# 1. Bỏ môi trường ảo Python
+venv/
+env/
+.venv/
+
+# 2. Bỏ file rác của hệ thống và IDE
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# 3. Bỏ dữ liệu nặng (Video thô, mảng chuỗi .npy)
+data/raw/
+data/raw/dynamic_videos/
+data/processed/dynamic_data/
+
+# 4. (Tùy chọn) Mô hình máy học: 
+# File .pkl nhẹ (<20MB) như static_model.pkl hoặc dynamic_model.pkl có thể giữ lại đẩy lên
+# Nếu file .pkl của bạn quá nặng (>50MB), bỏ comment dòng dưới:
+# saved_models/*.pkl
