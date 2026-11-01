@@ -89,8 +89,21 @@ def load_samples():
         ldir = os.path.join(DYNAMIC_DIR, label)
         if not os.path.isdir(ldir):
             continue
-        for f in sorted(glob.glob(os.path.join(ldir, "*.npy"))):
-            arr = np.load(f)
+        
+        # Tìm cả file .npy và .pkl
+        files = sorted(glob.glob(os.path.join(ldir, "*.npy")) + glob.glob(os.path.join(ldir, "*.pkl")))
+        for f in files:
+            if f.endswith(".npy"):
+                arr = np.load(f)
+            else:
+                with open(f, "rb") as pkl_f:
+                    data = pickle.load(pkl_f)
+                arr = np.array(data, dtype=np.float32)
+
+            # Nếu dữ liệu 84 chiều (2 tay), lấy 42 chiều tay chính hoặc co về FRAME_DIM để khớp hàm trích đặc trưng
+            if arr.ndim == 2 and arr.shape[1] > FRAME_DIM:
+                arr = arr[:, :FRAME_DIM]
+
             if arr.ndim != 2 or arr.shape[1] != FRAME_DIM:
                 bad_format += 1
                 continue
@@ -99,12 +112,12 @@ def load_samples():
                 too_short += 1
                 continue
             samples.append((label, seq))
+            
     if bad_format:
-        print(f"[Cảnh báo] Bỏ qua {bad_format} file sai định dạng (dữ liệu cũ đã chuẩn hóa không dùng được).")
+        print(f"[Cảnh báo] Bỏ qua {bad_format} file sai định dạng.")
     if too_short:
         print(f"[Cảnh báo] Bỏ qua {too_short} mẫu quá ngắn / mất tay.")
     return samples
-
 
 def build_features(samples, aug_per_sample):
     rng = np.random.default_rng(SEED)

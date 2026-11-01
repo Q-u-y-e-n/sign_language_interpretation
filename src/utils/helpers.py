@@ -1,8 +1,11 @@
 """
 Tiện ích dùng chung cho hệ thống nhận diện ngôn ngữ ký hiệu tiếng Việt (QIPEDC 2020).
-- Tôn trọng kết quả Random Forest khi đoán đúng R và H.
-- Phân định H/V theo độ tách của hai ngón (khoảng cách đầu ngón + góc giữa hai ngón).
-- Khóa toàn bộ nhãn SPACE tĩnh.
+- Phân định U vs V vs H vs R dứt khoát:
+  + U: 2 ngón dựng đứng, khép sát song song.
+  + V: 2 ngón dựng đứng, xòe tách rõ rệt.
+  + H: 2 ngón chĩa ngang sang bên.
+  + R: 2 ngón bắt chéo đè lên nhau.
+- Tự động khóa toàn bộ nhãn SPACE tĩnh.
 """
 
 import os
@@ -59,7 +62,7 @@ def load_labels_config(path=LABELS_CONFIG_PATH):
 
 
 # ---------------------------------------------------------
-# 3. CAMERA DIRECTSHOW
+# 3. CAMERA DIRECTSHOW & MEDIAPIPE
 # ---------------------------------------------------------
 def open_camera(width=640, height=480):
     for idx in (0, 1):
@@ -82,7 +85,7 @@ def open_camera(width=640, height=480):
 def create_hands():
     return mp_hands.Hands(
         static_image_mode=False,
-        max_num_hands=1,
+        max_num_hands=2,             # Bật 2 tay để nhận diện từ ngữ động 2 tay
         model_complexity=1,
         min_detection_confidence=0.60,
         min_tracking_confidence=0.60
@@ -141,7 +144,6 @@ def _hand_size(lm):
 def _hv_metrics(lm):
     """Đo độ tách của hai ngón trỏ-giữa và hướng chung của chúng."""
     size = _hand_size(lm)
-    # Vector hướng của từng ngón (gốc MCP -> đầu ngón)
     ix, iy = lm[8].x - lm[5].x, lm[8].y - lm[5].y
     mx, my = lm[12].x - lm[9].x, lm[12].y - lm[9].y
     ni, nm = math.hypot(ix, iy), math.hypot(mx, my)
@@ -149,15 +151,13 @@ def _hv_metrics(lm):
         return {"v_score": 0.5, "gap": 0.0, "angle": 0.0, "vertical": 1.0}
 
     cosv = max(-1.0, min(1.0, (ix * mx + iy * my) / (ni * nm)))
-    angle = math.degrees(math.acos(cosv))          # góc giữa hai ngón
-    gap = _dist_2d(lm, 8, 12) / size               # khoảng cách hai đầu ngón
+    angle = math.degrees(math.acos(cosv))
+    gap = _dist_2d(lm, 8, 12) / size
 
-    # Điểm "tách ngón" 0..1 (càng cao càng giống V)
     gap_s = min(1.0, max(0.0, (gap - 0.18) / 0.20))
     ang_s = min(1.0, max(0.0, (angle - 8.0) / 20.0))
     v_score = 0.5 * gap_s + 0.5 * ang_s
 
-    # Hướng chung: tỉ lệ |dy| / |dx| (lớn = dựng đứng, nhỏ = nằm ngang)
     sx, sy = ix + mx, iy + my
     vertical = abs(sy) / max(abs(sx), 1e-6)
     return {"v_score": v_score, "gap": gap, "angle": angle, "vertical": vertical}
@@ -171,21 +171,12 @@ HV_FEATURE_NAMES = [
 
 
 def hv_features(lm):
-    """
-    Đặc trưng hình học THÔ (không xoay chuẩn hoá) để phân biệt H và V.
-    Gồm cả hướng bàn tay/ngón tay; dx lấy trị tuyệt đối để không phụ thuộc tay trái/phải.
-    """
     size = _hand_size(lm)
     ix, iy = (lm[8].x - lm[5].x) / size, (lm[8].y - lm[5].y) / size
     mx, my = (lm[12].x - lm[9].x) / size, (lm[12].y - lm[9].y) / size
     ax, ay = (lm[9].x - lm[0].x) / size, (lm[9].y - lm[0].y) / size
     ni, nm = math.hypot(ix, iy), math.hypot(mx, my)
-    if ni < 1e-6 or nm < 1e-6:
-        angle = 0.0
-    else:
-        cosv = max(-1.0, min(1.0, (ix * mx + iy * my) / (ni * nm)))
-        angle = math.degrees(math.acos(cosv))
-    # góc hướng (độ): dương = hướng lên, 0 = nằm ngang
+    angle = 0.0 if (ni < 1e-6 or nm < 1e-6) else math.degrees(math.acos(max(-1.0, min(1.0, (ix * mx + iy * my) / (ni * nm)))))
     finger_dir = math.degrees(math.atan2(-(iy + my), abs(ix + mx)))
     axis_dir = math.degrees(math.atan2(-ay, abs(ax)))
     return [
@@ -202,7 +193,6 @@ _hv_cache = {"loaded": False, "cfg": None}
 
 
 def reload_hv_model():
-    """Gọi sau khi vừa hiệu chuẩn để nạp lại tham số mới từ labels_config.json."""
     _hv_cache["loaded"] = False
     _hv_cache["cfg"] = None
 
@@ -218,7 +208,6 @@ def _load_hv_model():
 
 
 def predict_hv(lm):
-    """Trả về (nhãn, xác suất) từ bộ phân loại H/V đã hiệu chuẩn; None nếu chưa có."""
     c = _load_hv_model()
     if c is None:
         return None
@@ -234,11 +223,6 @@ def predict_hv(lm):
 
 
 def fit_hv_classifier(samples_h, samples_v, group_size=30):
-    """
-    Huấn luyện hồi quy logistic H/V từ mẫu thu trực tiếp, lưu tham số vào mục
-    "hv_classifier" của labels_config.json (file có sẵn, không tạo file mới).
-    Trả về (True, độ chính xác kiểm chứng chéo) hoặc (False, thông báo lỗi).
-    """
     try:
         from sklearn.linear_model import LogisticRegression
         from sklearn.model_selection import GroupKFold, cross_val_score
@@ -247,7 +231,6 @@ def fit_hv_classifier(samples_h, samples_v, group_size=30):
     except ImportError:
         return False, "Thiếu scikit-learn"
 
-    # Đọc cấu hình hiện có; nếu file lỗi thì dừng, không ghi đè làm mất dữ liệu
     cfg = {}
     if os.path.exists(LABELS_CONFIG_PATH):
         try:
@@ -257,7 +240,7 @@ def fit_hv_classifier(samples_h, samples_v, group_size=30):
             return False, f"labels_config.json không đọc được ({exc})"
 
     X = np.asarray(list(samples_h) + list(samples_v), dtype=np.float64)
-    y = np.asarray([0] * len(samples_h) + [1] * len(samples_v))   # 1 = V
+    y = np.asarray([0] * len(samples_h) + [1] * len(samples_v))
     groups = np.concatenate([
         np.arange(len(samples_h)) // group_size,
         1000 + np.arange(len(samples_v)) // group_size,
@@ -287,9 +270,8 @@ def fit_hv_classifier(samples_h, samples_v, group_size=30):
 
 
 def hv_debug(lm):
-    """Chuỗi debug để đo ngưỡng H/V ngoài thực tế."""
     m = _hv_metrics(lm)
-    text = f"V={m['v_score']:.2f} gap={m['gap']:.2f} goc={m['angle']:.0f} dung={m['vertical']:.1f}"
+    text = f"gap={m['gap']:.2f} goc={m['angle']:.0f} dung={m['vertical']:.1f}"
     res = predict_hv(lm)
     if res is not None:
         text += f" | HVmodel={res[0]}({res[1] * 100:.0f}%)"
@@ -302,46 +284,54 @@ def hv_debug(lm):
 def refine_static_label(landmarks, model_label):
     """
     Tinh chỉnh nhãn dựa trên hình thái học thực tế:
-    - Nếu Random Forest đã đoán R, giữ nguyên R.
-    - Phân định H vs V dựa trên độ tách của hai ngón.
-    - Phân định T vs P, D vs DD chuẩn xác.
+    - Phân định rõ U vs V vs H vs R:
+      + Nếu 2 ngón bắt chéo -> R.
+      + Nếu chĩa ngang sang bên -> H.
+      + Nếu dựng đứng: xòe rộng -> V, khép sát -> U.
+    - Phân định T vs P, D vs DD, L vs DD, M vs N, I vs Y, C vs O.
     """
     lm = landmarks
     label = str(model_label).strip().upper()
     size = _hand_size(lm)
 
-    # 1. CẶP U vs R:
-    if label == "R":
-        # Random Forest đã nhận diện đúng R thì giữ nguyên R, không can thiệp ép về U!
-        return "R"
-    elif label == "U":
-        # Nếu model đoán U, chỉ đổi sang R khi hai ngón thực sự bắt chéo
+    # 1. CẶP U vs R vs V vs H:
+    if label in ("U", "R", "V", "H"):
+        # Ưu tiên kiểm tra chữ R (bắt chéo 2 ngón)
         base_dx = lm[9].x - lm[5].x
         tip_dx = lm[12].x - lm[8].x
-        if base_dx * tip_dx < 0 or (lm[12].x < lm[8].x and abs(tip_dx) < 0.02):
+        if label == "R" or (base_dx * tip_dx < 0) or (lm[12].x < lm[8].x and abs(tip_dx) < 0.02):
             return "R"
-        return "U"
 
-    # 2. CẶP H vs V (chỉ can thiệp khi đã hiệu chuẩn bằng phím 1/2/3):
-    if label in ("H", "V"):
-        # Ưu tiên bộ phân loại H/V học từ dữ liệu thật (phím 1/2/3 trong test_realtime_vietnamese.py)
+        # Ưu tiên kiểm tra bộ phân loại H/V đã hiệu chuẩn bằng phím 1/2/3
         hv = predict_hv(lm)
         if hv is not None:
             hv_label, hv_p = hv
-            return hv_label if (hv_p >= 0.70 and hv_label in ("H", "V")) else label
-        # Chưa hiệu chuẩn: tin Random Forest, không dùng luật đoán tay
-        return label
+            if hv_p >= 0.70 and hv_label in ("H", "V"):
+                return hv_label
 
-    # 3. CẶP T vs P:
+        # Vector hướng trục: Ngón trỏ (5->8) và Ngón giữa (9->12)
+        dx_total = abs(lm[8].x - lm[5].x) + abs(lm[12].x - lm[9].x)
+        dy_total = abs(lm[8].y - lm[5].y) + abs(lm[12].y - lm[9].y)
+
+        # CHỮ H: Chĩa ngang sang bên rõ rệt
+        if dx_total > dy_total * 0.80:
+            return "H"
+
+        # CHỮ DỰNG ĐỨNG: Phân định dứt khoát V vs U dựa vào khoảng cách 2 đầu ngón
+        gap_tips = _dist_2d(lm, 8, 12) / size
+        if gap_tips >= 0.23:
+            return "V"
+        else:
+            return "U"
+
+    # 2. CẶP T vs P:
     if label in ("T", "P"):
         index_len = _dist_2d(lm, 5, 8) / size
-        # Chữ P: ngón trỏ duỗi dài
-        # Chữ T: ngón trỏ gập cuộn chặt lại thành nắm tay
         if index_len > 0.42:
             return "P"
         return "T"
 
-    # 4. CẶP D vs DD (Đ):
+    # 3. CẶP D vs DD (Đ):
     if label in ("D", "DD"):
         dist_thumb_to_mid_tip = _dist_2d(lm, 4, 12) / size
         dist_thumb_cross_idx = _dist_2d(lm, 4, 6) / size
@@ -352,14 +342,14 @@ def refine_static_label(landmarks, model_label):
             return "DD"
         return label
 
-    # 5. CẶP L vs DD (Đ):
+    # 4. CẶP L vs DD (Đ):
     if label == "L":
         dist_thumb_cross_idx = _dist_2d(lm, 4, 6) / size
         if dist_thumb_cross_idx < 0.22:
             return "DD"
         return "L"
 
-    # 6. CẶP M vs N:
+    # 5. CẶP M vs N:
     if label in ("M", "N"):
         ring_len = _dist_2d(lm, 13, 16) / size
         ring_follows_mid = abs(lm[16].y - lm[12].y) / size
@@ -367,12 +357,12 @@ def refine_static_label(landmarks, model_label):
             return "M"
         return "N"
 
-    # 7. CẶP I vs Y:
+    # 6. CẶP I vs Y:
     if label in ("I", "Y"):
         thumb_spread = _dist_2d(lm, 4, 5) / size
         return "Y" if thumb_spread > 0.35 else "I"
 
-    # 8. CẶP C vs O:
+    # 7. CẶP C vs O:
     if label in ("C", "O"):
         gap = min(_dist_2d(lm, 4, 8), _dist_2d(lm, 4, 12)) / size
         return "C" if gap > 0.27 else "O"

@@ -73,6 +73,41 @@
             "type": "mark",
             "name": "Dấu phẩy (,)",
             "desc": "Ngón trỏ kéo một nét ngắn chếch xuống"
+        },
+        "XIN_CHAO": {
+            "name": "Xin chào",
+            "type": "word",
+            "text": "Xin chào"
+        },
+        "CAM_ON": {
+            "name": "Cảm ơn",
+            "type": "word",
+            "text": "Cảm ơn"
+        },
+        "TAM_BIET": {
+            "name": "Tạm biệt",
+            "type": "word",
+            "text": "Tạm biệt"
+        },
+        "TOI_1": {
+            "name": "Mình",
+            "type": "word",
+            "text": "Mình"
+        },
+        "TOI_2": {
+            "name": "Mình",
+            "type": "word",
+            "text": "Mình"
+        },
+        "TOI_3": {
+            "name": "Mình",
+            "type": "word",
+            "text": "Mình"
+        },
+        "TEN_LA": {
+            "name": "Tên là",
+            "type": "word",
+            "text": "Tên là"
         }
     }
 }

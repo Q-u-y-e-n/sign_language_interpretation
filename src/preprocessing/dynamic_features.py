@@ -232,3 +232,30 @@ def augment_sequence(seq, rng):
     new_t = max(int(round(t * rng.uniform(0.8, 1.25))), 4)
     old, new = np.linspace(0, 1, t), np.linspace(0, 1, new_t)
     return np.stack([np.interp(new, old, out[:, k]) for k in range(out.shape[1])], axis=1)
+
+
+
+def landmarks_to_frame_2hands(results, aspect_ratio):
+    """
+    Trích xuất vector 84 chiều cho mỗi frame:
+    - 42 chiều tay Trái (21 landmarks x [x * aspect, y])
+    - 42 chiều tay Phải (21 landmarks x [x * aspect, y])
+    Nếu thiếu tay nào thì bù 42 số 0.0 cho tay đó.
+    """
+    left_vec = [0.0] * 42
+    right_vec = [0.0] * 42
+
+    if results.multi_hand_landmarks and results.multi_handedness:
+        for hand_lms, handedness in zip(results.multi_hand_landmarks, results.multi_handedness):
+            label = handedness.classification[0].label  # 'Left' hoặc 'Right'
+            vec = []
+            for lm in hand_lms.landmark:
+                vec.extend([lm.x * aspect_ratio, lm.y])
+
+            # Chú ý: MediaPipe khi soi gương (flip frame) nhãn Left/Right có thể tương ứng tay thực tế
+            if label == "Left":
+                left_vec = vec
+            else:
+                right_vec = vec
+
+    return left_vec + right_vec  # Vector đúng 84 chiều
