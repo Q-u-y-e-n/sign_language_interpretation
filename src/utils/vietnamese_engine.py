@@ -1,13 +1,13 @@
 """
-Bộ máy ghép chữ tiếng Việt từ ký hiệu.
+Bộ máy ghép chữ tiếng Việt từ ký hiệu (QIPEDC 2020).
 
-  apply_static_char : thêm chữ cái / dấu cách / dấu mũ-móc-trăng (ký hiệu tĩnh)
+  apply_static_char : thêm chữ cái / số đếm / dấu cách / dấu mũ-móc-trăng (ký hiệu tĩnh)
   apply_mark_to_text: thêm dấu thanh (sắc huyền hỏi ngã nặng) hoặc dấu câu (ký hiệu động)
   apply_word        : thêm nguyên một từ (ký hiệu động dạng từ ngữ)
 
-Dấu thanh được đặt đúng quy tắc chính tả: ưu tiên nguyên âm có mũ/móc/trăng
-(TIÊNG + sắc -> TIẾNG), "qu"/"gi" không tính là nguyên âm, cụm oa/oe/uy mở
-đặt ở nguyên âm thứ hai (HOÀ, THUỲ), còn lại theo luật nguyên âm đôi/ba.
+Hỗ trợ 2 chế độ (mode):
+  - "ALPHA": Chế độ chữ cái thông thường.
+  - "NUM"  : Chế độ số đếm, tự động chuyển đổi các tư thế trùng hình thái (O->0, D->1, V->2, W->3, B->4...)
 """
 import unicodedata
 
@@ -27,6 +27,20 @@ STATIC_MODIFIERS = {
     'DAU_MU':    {'A': 'Â', 'E': 'Ê', 'O': 'Ô'},
     'DAU_MOC':   {'O': 'Ơ', 'U': 'Ư'},
     'DAU_TRANG': {'A': 'Ă'},
+}
+
+# Bảng ánh xạ chuyển đổi chữ cái trùng hình thái sang số đếm
+ALPHA_TO_NUM_MAP = {
+    "O": "0", "SO_0": "0", "0": "0",
+    "D": "1", "SO_1": "1", "1": "1",
+    "V": "2", "SO_2": "2", "2": "2",
+    "W": "3", "SO_3": "3", "3": "3",
+    "B": "4", "SO_4": "4", "4": "4",
+    "SO_5": "5", "5": "5",
+    "SO_6": "6", "6": "6",
+    "SO_7": "7", "7": "7",
+    "SO_8": "8", "8": "8",
+    "SO_9": "9", "9": "9",
 }
 
 
@@ -77,9 +91,9 @@ def _find_cluster(syl):
     base = [_base_upper(c) for c in syl]
     isv = [b in VOWELS for b in base]
     if len(base) >= 2 and base[0] == 'Q' and base[1] == 'U':
-        isv[1] = False                                   # qu-: U là phụ âm
+        isv[1] = False                                  # qu-: U là phụ âm
     elif len(base) >= 3 and base[0] == 'G' and base[1] == 'I' and isv[2]:
-        isv[1] = False                                   # gi + nguyên âm: I là phụ âm
+        isv[1] = False                                  # gi + nguyên âm: I là phụ âm
     i = len(syl) - 1
     while i >= 0 and not isv[i]:
         i -= 1
@@ -134,24 +148,46 @@ def _retone(syl):
 # --------------------------------------------------------------------------
 # API chính
 # --------------------------------------------------------------------------
-def apply_static_char(current_text, char_label):
+def apply_static_char(current_text, char_label, mode="ALPHA"):
+    """
+    Xử lý thêm chữ cái, số đếm hoặc dấu mũ/móc/trăng.
+    Tham số mode:
+      - "ALPHA": Chế độ chữ cái thông thường.
+      - "NUM"  : Chế độ số đếm.
+    """
     if not char_label:
         return current_text
     text = _nfc(current_text)
+    lbl = str(char_label).strip().upper()
 
-    if char_label == 'SPACE':
+    # 1. Chế độ SỐ ĐẾM (NUM)
+    if mode == "NUM":
+        if lbl in ALPHA_TO_NUM_MAP:
+            return text + ALPHA_TO_NUM_MAP[lbl]
+        if lbl.startswith("SO_"):
+            return text + lbl.replace("SO_", "")
+        if lbl.isdigit():
+            return text + lbl
+        return text + lbl
+
+    # 2. Chế độ CHỮ CÁI (ALPHA)
+    if lbl == 'SPACE':
         return text + " " if text and not text.endswith(" ") else text
 
-    if char_label in ('DD', 'Đ'):
+    # Nhãn số khi thu thập độc lập: SO_0 -> 0, SO_1 -> 1...
+    if lbl.startswith("SO_"):
+        return text + lbl.replace("SO_", "")
+
+    if lbl in ('DD', 'Đ'):
         return text + 'Đ'
 
-    if char_label in STATIC_MODIFIERS:
+    if lbl in STATIC_MODIFIERS:
         span = _last_syllable_span(text)
         if span is None:
             return text
         s, e = span
         syl = list(text[s:e])
-        table = STATIC_MODIFIERS[char_label]
+        table = STATIC_MODIFIERS[lbl]
         for i in range(len(syl) - 1, -1, -1):
             base, tone = _split_tone(syl[i])
             key = base.upper()
@@ -199,8 +235,11 @@ def apply_word(current_text, word_text):
 
 
 # --------------------------------------------------------------------------
+# Kiểm thử đơn vị (Unit Tests)
+# --------------------------------------------------------------------------
 if __name__ == "__main__":
     tests = [
+        # Ghép dấu thanh ngữ âm
         (apply_mark_to_text("TIÊNG", "SAC"), "TIẾNG"),
         (apply_mark_to_text("TOAN", "SAC"), "TOÁN"),
         (apply_mark_to_text("HOA", "HUYEN"), "HOÀ"),
@@ -215,17 +254,29 @@ if __name__ == "__main__":
         (apply_mark_to_text("CHAO", "NANG"), "CHẠO"),
         (apply_mark_to_text("A", "CHAM"), "A. "),
         (apply_mark_to_text("A, ", "CHAM"), "A. "),
+        # Ghép chữ và dấu phụ
+        (apply_static_char("TIENG", "DAU_MU"), "TIÊNG"),
+        (apply_static_char("TOAN", "SPACE"), "TOAN "),
+        (apply_static_char("D", "DD"), "DĐ"),
+        (apply_word("XIN ", "CẢM ƠN"), "XIN CẢM ƠN "),
+        (apply_word("", "TÔI"), "TÔI "),
+        # Chế độ SỐ ĐẾM (NUM): Phân định các tư thế trùng
+        (apply_static_char("SO ", "O", mode="NUM"), "SO 0"),
+        (apply_static_char("SO ", "D", mode="NUM"), "SO 1"),
+        (apply_static_char("NAM ", "V", mode="NUM"), "NAM 2"),
+        (apply_static_char("TUOI ", "W", mode="NUM"), "TUOI 3"),
+        (apply_static_char("SO ", "B", mode="NUM"), "SO 4"),
+        (apply_static_char("SO ", "SO_5", mode="NUM"), "SO 5"),
+        # Chế độ CHỮ (ALPHA): Giữ nguyên chữ cái
+        (apply_static_char("QUY", "E", mode="ALPHA"), "QUYE"),
+        (apply_static_char("B", "O", mode="ALPHA"), "BO"),
+        (apply_static_char("V", "D", mode="ALPHA"), "VD"),
     ]
     t = "DUOC"
     t = apply_static_char(t, "DAU_MOC")
     t = apply_static_char(t, "DAU_MOC")
     tests.append((t, "DƯƠC"))
     tests.append((apply_mark_to_text(t, "NANG"), "DƯỢC"))
-    tests.append((apply_static_char("TIENG", "DAU_MU"), "TIÊNG"))
-    tests.append((apply_static_char("TOAN", "SPACE"), "TOAN "))
-    tests.append((apply_static_char("D", "DD"), "DĐ"))
-    tests.append((apply_word("XIN ", "CẢM ƠN"), "XIN CẢM ƠN "))
-    tests.append((apply_word("", "TÔI"), "TÔI "))
 
     bad = [(got, want) for got, want in tests if got != want]
     for got, want in bad:

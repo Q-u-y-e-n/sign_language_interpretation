@@ -26,7 +26,17 @@
         "SPACE": "Dấu cách",
         "DAU_MU": "Dấu mũ (^)",
         "DAU_MOC": "Dấu móc",
-        "DAU_TRANG": "Dấu trăng khuyết"
+        "DAU_TRANG": "Dấu trăng khuyết",
+        "SO_0": "0",
+        "SO_1": "1",
+        "SO_2": "2",
+        "SO_3": "3",
+        "SO_4": "4",
+        "SO_5": "5",
+        "SO_6": "6",
+        "SO_7": "7",
+        "SO_8": "8",
+        "SO_9": "9"
     },
     "dynamic_settings": {
         "min_confidence": 0.45,

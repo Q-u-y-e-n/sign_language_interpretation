@@ -10,6 +10,13 @@ python src/models/train_dynamic.py
 
 ## train lại mô hình động
 
+## Train mô hình động 2 tay
+python src/data_collection/collect_dynamic_2hands.py
+
+## lưu mô hình
+
+
+
 
 
 # Hệ Thống Nhận Diện Ngôn Ngữ Ký Hiệu Tiếng Việt (QIPEDC 2020)

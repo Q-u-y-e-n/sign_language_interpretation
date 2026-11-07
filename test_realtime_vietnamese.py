@@ -1,10 +1,10 @@
 """
-Nhận diện ngôn ngữ ký hiệu tiếng Việt theo thời gian thực (QIPEDC 2020).
-- Khắc phục hoàn toàn việc nhầm lẫn U vs V vs H vs R.
-- Khắc phục lỗi nhảy từ động (như TEN_LA) khi làm chữ tĩnh hoặc Dấu Mũ (DAU_MU)[cite: 6].
-- Ràng buộc số lượng tay: Các từ động 2 tay chỉ kích hoạt khi đủ 2 bàn tay trên camera.
-- Ghép câu tự nhiên: Từ động + Chữ cái tĩnh đánh vần tên riêng.
-Chạy: python test_realtime_vietnamese.py
+Nhận diện ngôn ngữ ký hiệu tiếng Việt thời gian thực (QIPEDC 2020).
+- Phân định chuẩn: H (3 ngón) vs V (2 ngón xòe) vs U (2 ngón khép).
+- Cứu chữ Y khi bị mô hình nhầm với Số 6.
+- Cân bằng độ nhạy tối ưu cho Ký hiệu động (Tôi, Tên là, Xin chào, Dấu thanh).
+- Phím 'N' đổi chế độ Chữ <-> Số chuẩn xác 100%.
+Chạy từ thư mục gốc: python test_realtime_vietnamese.py
 """
 import os
 import sys
@@ -32,40 +32,60 @@ from src.utils.helpers import (
     mp_hands, mp_drawing,
 )
 
-# ---------------- Cấu hình phân loại & lọc nhiễu ----------------
+# ---------------- CẤU HÌNH NGƯỠNG ĐÃ ĐƯỢC CÂN BẰNG CHUẨN ----------------
 SMOOTH_WINDOW = 6
-REQUIRED_STABLE = 6
-FAST_STABLE = 3                   # M, N, dấu mũ, móc, trăng ăn nhanh sau 3 frame
-FAST_LABELS = ('M', 'N', 'DAU_MU', 'DAU_MOC', 'DAU_TRANG')
-MIN_CONF = 0.50
-MIN_MARGIN = 0.10
+REQUIRED_STABLE = 6               # 6 frame (~0.2s) để xác nhận chữ tĩnh
+FAST_STABLE = 3                   # Dấu mũ/móc/trăng và số ăn nhanh sau 3 frame
+FAST_LABELS = ('DAU_MU', 'DAU_MOC', 'DAU_TRANG')
+
+MIN_STATIC_CONF = 0.58            # Ngưỡng tĩnh thực tế (tránh bị quá cao làm mất chữ)
+MIN_STATIC_MARGIN = 0.12
+
 DYNAMIC_STOP_THR_NORMAL = 0.030
-DYNAMIC_STOP_THR_RELAXED = 0.045
+DYNAMIC_STOP_THR_RELAXED = 0.042
 STATUS_HOLD = 35
-FREEZE_AFTER_MARK = 18            # Khóa tĩnh sau khi ăn dấu/từ động để tránh chữ rác[cite: 2]
+FREEZE_AFTER_MARK = 18
 MARK_LABELS = {'SAC', 'HUYEN', 'HOI', 'NGA', 'NANG', 'CHAM', 'PHAY'}
 DROP_HAND_SPACE_DELAY = 1.2
 MAX_DYNAMIC_RECORD_FRAMES = 50
-MIN_MARK_SPAN = 0.045
-JITTER_ABORT_FRAMES = 10
-JITTER_ABORT_SPAN = 0.03
-NO_START_FRAMES = 8
-HV_RUN_SAMPLES = 300
-HV_SAMPLE_EVERY = 2
-HV_MIN_SAMPLES = 150
 
-# Ngưỡng chặt chẽ cho Ký hiệu động
-MIN_DYNAMIC_WORD_CONF = 0.75      # Từ động (TEN_LA, TOI...) phải chắc chắn >= 75%
-MIN_DYNAMIC_MARK_CONF = 0.40      # Dấu thanh (SAC, HUYEN...) cần >= 40%
-MIN_MARGIN_OVER_REST = 0.25       # Phải vượt nhãn đứng thứ 2 ít nhất 25%
+# NGƯỠNG ĐỘNG HỢP LÝ: Đảm bảo ăn cử chỉ đã train nhưng không ăn huơ tay rác
+MIN_MARK_SPAN = 0.045             # Độ vung tay vừa phải cho dấu và từ ngữ
+MIN_DYNAMIC_WORD_CONF = 0.60      # Từ động (TOI, XIN_CHAO, TEN_LA...) đạt >= 60%
+MIN_DYNAMIC_MARK_CONF = 0.38      # Dấu thanh đạt >= 38%
+MIN_MARGIN_OVER_REST = 0.18       # Vượt nhãn REST ít nhất 18%
 
-# Danh mục các từ động bắt buộc phải thực hiện bằng 2 TAY
-TWO_HAND_GESTURES = {'TEN_LA', 'CAM_ON_2', 'XIN_CHAO_2', 'GIA_DINH', 'BAN_BE', 'DONG_Y_2'}
+# Danh mục từ động BẮT BUỘC dùng 2 tay (nếu từ nào làm 1 tay thì KHÔNG đưa vào đây)
+TWO_HAND_GESTURES = {'TEN_LA', 'CAM_ON_2', 'XIN_CHAO_2', 'GIA_DINH', 'BAN_BE'}
 
-# Gộp U, V, H, R chung nhóm để hình học phân loại chuẩn xác
+# BẢNG ÁNH XẠ CHẾ ĐỘ CHỮ:
+NUM_TO_ALPHA_MAP = {
+    "SO_0": "O", "0": "O",
+    "SO_1": "D", "1": "D",
+    "SO_2": "V", "2": "V",
+    "SO_3": "W", "3": "W",
+    "SO_4": "B", "4": "B",
+    "SO_6": "Y", "6": "Y",        # Cứu chữ Y nếu model đoán nhầm sang 6
+}
+
+# BẢNG ÁNH XẠ CHẾ ĐỘ SỐ:
+ALPHA_TO_NUM_MAP = {
+    "O": "0", "SO_0": "0", "0": "0",
+    "D": "1", "SO_1": "1", "1": "1",
+    "V": "2", "SO_2": "2", "2": "2",
+    "W": "3", "SO_3": "3", "3": "3",
+    "B": "4", "SO_4": "4", "4": "4",
+    "SO_5": "5", "5": "5",
+    "SO_6": "6", "6": "6", "Y": "6",
+    "SO_7": "7", "7": "7",
+    "SO_8": "8", "8": "8",
+    "SO_9": "9", "9": "9",
+}
+
+# Gộp nhóm tương đồng để tính mass xác suất
 CONFUSABLE_GROUPS = [
-    {"U", "V", "H", "R"}, {"T", "P"}, {"D", "DD", "L"},
-    {"M", "N"}, {"I", "Y"}, {"C", "O"},
+    {"U", "V", "H", "R", "SO_2"}, {"T", "P"}, {"D", "DD", "L", "SO_1"},
+    {"M", "N"}, {"I", "Y", "SO_6", "6"}, {"C", "O", "SO_0"}, {"B", "SO_4"}, {"W", "SO_3"}
 ]
 
 
@@ -99,13 +119,8 @@ def apply_dynamic(label, text, dyn_cfg):
     kind = dynamic_kind(label, dyn_cfg)
     if kind == "mark":
         return apply_mark_to_text(text, label)
-    
-    # Ghép từ động chuẩn ngữ pháp kèm khoảng trắng phân cách
     word = dyn_cfg.get(label, {}).get("text") or label.replace("_", " ")
-    text = text.strip()
-    if text:
-        return f"{text} {word} "
-    return f"{word} "
+    return apply_word(text, word)
 
 
 def trace_span(trace, n):
@@ -138,8 +153,6 @@ def main():
 
     cfg = load_labels_config()
     dyn_cfg = cfg.get("dynamic_labels", {})
-    settings = cfg.get("dynamic_settings", {})
-    min_conf = float(settings.get("min_confidence", 0.35))
 
     cap = open_camera()
     if cap is None:
@@ -156,12 +169,12 @@ def main():
     show_debug = True
     fps, t_prev = 0.0, time.time()
 
+    input_mode = "ALPHA"
+
     segmenter = MotionSegmenter()
-    if hasattr(segmenter, "start_thr"):
-        segmenter.start_thr = 0.040
-    if hasattr(segmenter, "stop_thr"):
-        segmenter.stop_thr = 0.024
-    start_thr = getattr(segmenter, "start_thr", START_THR)
+    segmenter.start_thr = 0.040
+    segmenter.stop_thr = 0.024
+    start_thr = segmenter.start_thr
 
     prob_buf = deque(maxlen=SMOOTH_WINDOW)
     trace = deque(maxlen=200)
@@ -205,6 +218,7 @@ def main():
                     status_hold -= 1
 
                 stat_label, stat_conf = None, 0.0
+                is_recognized = False
                 calibrating = calib_label is not None
 
                 # ================= XỬ LÝ BÀN TAY =================
@@ -212,22 +226,11 @@ def main():
                     hand_absent_start_time = None
                     space_inserted_on_drop = False
 
-                    # Vẽ landmarks cho tất cả các tay xuất hiện
                     for hl in results.multi_hand_landmarks:
                         mp_drawing.draw_landmarks(frame, hl, mp_hands.HAND_CONNECTIONS)
                     
                     frame42 = landmarks_to_frame(hand, aspect)
                     trace.append((hand.landmark[9].x * aspect, hand.landmark[9].y))
-
-                    # Hiệu chuẩn H/V trực tiếp
-                    if calibrating:
-                        calib_i += 1
-                        if calib_i % HV_SAMPLE_EVERY == 0:
-                            hv_samples[calib_label].append(hv_features(hand.landmark))
-                            calib_run += 1
-                            if calib_run >= HV_RUN_SAMPLES:
-                                calib_msg = f"Đủ lượt {calib_label}. Bấm 1/2 thu tiếp, 3 để lưu"
-                                calib_label, calibrating = None, False
 
                     # 1. KÝ HIỆU ĐỘNG (Dấu thanh + Từ ngữ)
                     can_start = has_dynamic and freeze_static_timer == 0 and not calibrating and no_start_timer == 0
@@ -240,32 +243,28 @@ def main():
                         segmenter.reset()
                         recording = False
 
-                    # Hủy nét động nếu tay gần như đứng yên (tư thế tĩnh)
-                    if finished is None and recording and len(segmenter.seg) >= JITTER_ABORT_FRAMES:
-                        if trace_span(trace, len(segmenter.seg)) < JITTER_ABORT_SPAN:
+                    # Hủy nét động nếu tay đứng yên
+                    if finished is None and recording and len(segmenter.seg) >= 10:
+                        if trace_span(trace, len(segmenter.seg)) < 0.030:
                             segmenter.reset()
                             recording = False
-                            no_start_timer = NO_START_FRAMES
-                            dyn_debug = "Hủy nét: tay đứng yên (tư thế tĩnh)"
+                            no_start_timer = 8
 
                     if recording or speed > start_thr:
                         stable_counter, stable_label = 0, ""
                         prob_buf.clear()
 
-                    # Xử lý khi kết thúc nét chuyển động
+                    # Kết thúc nét cử chỉ động -> Đánh giá phân loại
                     if finished is not None:
                         stable_counter, stable_label = 0, ""
                         prob_buf.clear()
                         span = trace_span(trace, len(finished))
                         
-                        # KIỂM TRA HÌNH THÁI TĨNH TẠI ĐIỂM DỪNG:
-                        # Nếu điểm dừng là dấu mũ hoặc chữ cái rõ rệt -> Chỉ là động tác đưa tay vào vị trí[cite: 6]
                         vec_check = extract_and_normalize_landmarks(results.multi_hand_landmarks)
                         p_check = static_model.predict_proba([vec_check[:expected_dim]])[0]
                         max_static_p = float(np.max(p_check))
                         top_static_char = classes[int(np.argmax(p_check))]
-                        
-                        is_settling_into_static = (max_static_p >= 0.55) and (top_static_char in ('DAU_MU', 'DAU_MOC', 'DAU_TRANG'))
+                        is_settling_into_static = (max_static_p >= 0.65) and (top_static_char in ('DAU_MU', 'DAU_MOC', 'DAU_TRANG'))
 
                         if span >= MIN_MARK_SPAN and not is_settling_into_static:
                             seq = finalize_segment(finished)
@@ -275,14 +274,13 @@ def main():
                                 margin = conf - conf2
                                 dyn_debug = f"Động: {label} {pct(conf)} | #2 {label2} {pct(conf2)}"
 
-                                # RÀNG BUỘC SỐ LƯỢNG TAY: Từ động 2 tay bắt buộc phải có đủ 2 tay
                                 hand_count_valid = True
                                 if label in TWO_HAND_GESTURES and num_hands < 2:
                                     hand_count_valid = False
-                                    dyn_debug += " [Bỏ qua: Cần 2 tay]"
+                                    dyn_debug += " [Cần 2 tay]"
 
-                                # Kiểm tra ngưỡng phân loại và hiệu số an toàn với REST
                                 threshold = MIN_DYNAMIC_MARK_CONF if kind == "mark" else MIN_DYNAMIC_WORD_CONF
+                                
                                 is_valid = (
                                     label != "REST" 
                                     and kind != "rest" 
@@ -302,7 +300,7 @@ def main():
                         else:
                             segmenter.reset()
 
-                    # 2. KÝ HIỆU TĨNH (Chạy khi không vẽ động và không trong thời gian đóng băng)
+                    # 2. KÝ HIỆU TĨNH
                     if not recording and finished is None and freeze_static_timer == 0 and not calibrating:
                         vec = extract_and_normalize_landmarks(results.multi_hand_landmarks)
                         proba = static_model.predict_proba([vec[:expected_dim]])[0]
@@ -311,40 +309,64 @@ def main():
 
                         k1 = int(np.argmax(avg))
                         top_label = classes[k1]
-                        grp = group_of(top_label)
-
-                        group_mass = float(sum(avg[i] for i, c in enumerate(classes)
-                                               if c.strip().upper() in grp))
-                        others = [float(avg[i]) for i, c in enumerate(classes)
-                                  if c.strip().upper() not in grp]
-                        p2 = max(others) if others else 0.0
-                        margin = group_mass - p2
-
-                        stat_label = refine_static_label(hand.landmark, top_label)
-                        stat_conf = group_mass
-                        reliable = (group_mass >= MIN_CONF) and (margin >= MIN_MARGIN) and (len(prob_buf) >= 3)
                         raw_k = int(np.argmax(proba))
-                        debug_info = (f"Gốc:{classes[raw_k]}({proba[raw_k] * 100:.0f}%) | TB:{top_label} "
-                                      f"-> {stat_label} | nhóm={group_mass * 100:.0f}%")
+                        raw_label = classes[raw_k]
+                        raw_conf = float(proba[raw_k])
 
-                        if top_label.upper() in ("H", "V", "U", "R"):
-                            debug_info += " | " + hv_debug(hand.landmark)
+                        # BƯỚC 1: Tính mass xác suất trên nhãn gốc
+                        grp = group_of(top_label)
+                        group_mass = float(sum(avg[i] for i, c in enumerate(classes) if c.strip().upper() in grp))
+                        others = [float(avg[i]) for i, c in enumerate(classes) if c.strip().upper() not in grp]
+                        margin = group_mass - (max(others) if others else 0.0)
 
-                        target_stable = FAST_STABLE if stat_label in FAST_LABELS else REQUIRED_STABLE
-                        stop_thr = DYNAMIC_STOP_THR_RELAXED if stat_label in ('M', 'N', 'DAU_MU', 'DAU_MOC', 'DAU_TRANG') else DYNAMIC_STOP_THR_NORMAL
+                        stat_conf = group_mass
+                        is_recognized = (group_mass >= MIN_STATIC_CONF) and (margin >= MIN_STATIC_MARGIN) and (len(prob_buf) >= 3)
+
+                        # BƯỚC 2: Tinh chỉnh hình thái ngón (H 3 ngón, V 2 ngón, Y ngón út)
+                        refined = refine_static_label(hand.landmark, top_label)
+
+                        # BƯỚC 3: Ánh xạ chuẩn mực theo Mode
+                        if input_mode == "ALPHA":
+                            if refined in NUM_TO_ALPHA_MAP:
+                                stat_label = NUM_TO_ALPHA_MAP[refined]
+                            elif str(refined).startswith("SO_") or (str(refined).isdigit() and refined not in ('6',)):
+                                is_recognized = False
+                                stat_label = ""
+                            else:
+                                stat_label = refined
+                        else:  # input_mode == "NUM"
+                            if refined in ALPHA_TO_NUM_MAP:
+                                stat_label = ALPHA_TO_NUM_MAP[refined]
+                            elif str(refined).startswith("SO_"):
+                                digit = refined.replace("SO_", "")
+                                stat_label = digit if digit.isdigit() else ""
+                                if not stat_label: is_recognized = False
+                            elif str(refined).isdigit():
+                                stat_label = str(refined)
+                            else:
+                                is_recognized = False
+                                stat_label = ""
+
+                        debug_info = f"Gốc:{raw_label}({raw_conf*100:.0f}%) -> {stat_label} ({stat_conf*100:.0f}%)"
+                        if not is_recognized:
+                            debug_info += " [CHƯA RÕ]"
+
+                        is_fast = (input_mode == "NUM") or (stat_label in FAST_LABELS) or str(top_label).startswith("SO_")
+                        target_stable = FAST_STABLE if is_fast else REQUIRED_STABLE
+                        stop_thr = DYNAMIC_STOP_THR_RELAXED if is_fast else DYNAMIC_STOP_THR_NORMAL
                         holding = speed < stop_thr
 
-                        if holding and reliable and str(stat_label).upper() != "SPACE":
+                        if holding and is_recognized and stat_label and str(stat_label).upper() != "SPACE":
                             if stat_label == stable_label:
                                 stable_counter += 1
                                 if stable_counter >= target_stable and stat_label != last_added_label:
-                                    current_text = apply_static_char(current_text, stat_label)
+                                    current_text = apply_static_char(current_text, stat_label, mode=input_mode)
                                     last_added_label = stat_label
                             else:
                                 stable_label, stable_counter = stat_label, 1
                         else:
                             stable_counter = 0
-                            if not reliable:
+                            if not is_recognized:
                                 stable_label = ""
                     elif freeze_static_timer > 0 or calibrating:
                         stable_counter, stable_label = 0, ""
@@ -381,32 +403,37 @@ def main():
                 elif calibrating:
                     action = f"HIỆU CHUẨN {calib_label}: {calib_run}/{HV_RUN_SAMPLES}"
                 elif recording:
-                    action = f"ĐANG NHẬN DIỆN CỬ CHỈ... ({len(segmenter.seg)} frame)"
+                    action = f"ĐANG GHI NHẬN CỬ CHỈ... ({len(segmenter.seg)} frame)"
                 elif status_hold > 0:
                     action = status_msg
                 elif freeze_static_timer > 0:
                     action = "Đang chờ ký hiệu tiếp theo..."
-                elif stat_label and str(stat_label).upper() != "SPACE":
+                elif is_recognized and stat_label and str(stat_label).upper() != "SPACE":
                     shown = "Đ" if stat_label in ('DD', 'Đ') else stat_label
                     action = f"Đang giữ: {shown} ({stat_conf * 100:.0f}%)"
                 else:
-                    action = f"Đang chờ ({num_hands} tay)..."
+                    action = "Cử chỉ chưa rõ / Huơ tay tự do (?)"
 
-                # Thanh tiến trình tích lũy chữ tĩnh
+                # Thanh tiến trình
                 cv2.rectangle(frame, (0, 0), (w, 65), (35, 35, 35), -1)
-                if stable_counter > 0 and freeze_static_timer == 0:
-                    cur_target = FAST_STABLE if stable_label in FAST_LABELS else REQUIRED_STABLE
+                if stable_counter > 0 and is_recognized and freeze_static_timer == 0:
+                    is_fast = (input_mode == "NUM") or (stable_label in FAST_LABELS) or str(top_label).startswith("SO_")
+                    cur_target = FAST_STABLE if is_fast else REQUIRED_STABLE
                     prog = int((w - 40) * min(stable_counter, cur_target) / cur_target)
                     cv2.rectangle(frame, (20, 54), (20 + prog, 60), (0, 255, 0), -1)
 
-                # Khung kết quả văn bản
                 cv2.rectangle(frame, (0, h - 85), (w, h), (20, 20, 20), -1)
 
                 shown_text = current_text if current_text else "[Chưa có nội dung]"
                 if len(shown_text) > 40:
                     shown_text = "…" + shown_text[-39:]
+
+                mode_label = "[CHẾ ĐỘ: SỐ]" if input_mode == "NUM" else "[CHẾ ĐỘ: CHỮ]"
+                mode_color = (0, 165, 255) if input_mode == "NUM" else (0, 255, 0)
+
                 items = [
-                    (action, (20, 14), (0, 255, 255) if not recording else (0, 255, 0), 26),
+                    (action, (20, 14), (0, 255, 255) if is_recognized else (180, 180, 180), 24),
+                    (f"{mode_label} (Bấm N để đổi)", (w - 270, 40), mode_color, 16),
                     ("KẾT QUẢ:", (20, h - 78), (180, 180, 180), 18),
                     (shown_text, (20, h - 52), (0, 255, 0), 30),
                 ]
@@ -417,13 +444,9 @@ def main():
                         f"{' [REC]' if recording else ''}{freeze_text}",
                         (20, 72), (200, 200, 200), 16))
                     if debug_info:
-                        items.append((debug_info, (20, 95), (0, 255, 255), 16))
+                        items.append((debug_info, (20, 95), (0, 255, 255) if is_recognized else (100, 100, 255), 16))
                     if dyn_debug:
                         items.append((dyn_debug, (20, 118), (255, 200, 0), 16))
-                    items.append((
-                        f"HV mau: H={len(hv_samples['H'])} V={len(hv_samples['V'])} "
-                        f"(1=thu H, 2=thu V, 3=luu, 0=xoa) {calib_msg}",
-                        (20, 141), (180, 255, 180), 16))
                 frame = draw_texts(frame, items)
 
                 cv2.imshow(window, frame)
@@ -441,30 +464,10 @@ def main():
                     last_added_label = ""
                 elif key in (ord('d'), ord('D')):
                     show_debug = not show_debug
-                elif key == ord('1'):
-                    calib_label, calib_run, calib_i = "H", 0, 0
-                    calib_msg = "Đang thu mẫu H..."
-                elif key == ord('2'):
-                    calib_label, calib_run, calib_i = "V", 0, 0
-                    calib_msg = "Đang thu mẫu V..."
-                elif key == ord('0'):
-                    calib_label = None
-                    hv_samples = {"H": [], "V": []}
-                    calib_msg = "Đã xoá mẫu H/V"
-                elif key == ord('3'):
-                    nh, nv = len(hv_samples['H']), len(hv_samples['V'])
-                    if min(nh, nv) < HV_MIN_SAMPLES:
-                        calib_msg = f"Chưa đủ mẫu (cần ≥{HV_MIN_SAMPLES} mỗi nhãn)"
-                    else:
-                        calib_label = None
-                        ok, info = fit_hv_classifier(hv_samples['H'], hv_samples['V'])
-                        if ok:
-                            reload_hv_model()
-                            calib_msg = f"Đã lưu. Chính xác kiểm chứng {info * 100:.1f}%"
-                            print(f"[HV] {calib_msg}")
-                        else:
-                            calib_msg = f"Lỗi: {info}"
-                            print(f"[HV] {calib_msg}")
+                elif key in (ord('n'), ord('N')):
+                    input_mode = "NUM" if input_mode == "ALPHA" else "ALPHA"
+                    status_msg = f"Đã chuyển sang: {'[SỐ ĐẾM]' if input_mode == 'NUM' else '[CHỮ CÁI]'}"
+                    status_hold = STATUS_HOLD
     finally:
         cap.release()
         cv2.destroyAllWindows()
