@@ -36,3 +36,18 @@ Hệ thống nhận diện chữ cái tĩnh và nét vẽ dấu thanh động h�
 1. **Thu thập chữ cái tĩnh**:
    ```bash
    python src/data_collection/collect_static.py
+
+2. **thu thập chữ động 2 tay**
+python src/data_collection/collect_dynamic_2hands.py
+
+3. **Huấn luyện mô hình**
+python src/models/train_dynamic.py
+
+ ## cài thư viện thêm : pip install pyttsx3 customtkinter pillow
+
+ ## chạy giao diện
+ python app_gui.py
+ pip install gTTS pygame
+
+ ## train lại mô hình động
+ python src/models/train_dynamic.py --data-dir "data\processed\dynamic_data"

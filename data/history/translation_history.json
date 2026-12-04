@@ -1,0 +1,177 @@
+{
+  "records": [
+    {
+      "time": "2026-11-23 09:25:18",
+      "raw_vsl": "ABC HẹnDĐ Tạm biệtH thất vọngE HẹnGI HẹnK gìL MìnhMN HẹnO hạnh phúcP MìnhQR HẹnSTUY HẹnXC CO Hẹn",
+      "normalized_vi": "ABC HẹnDĐ Tạm biệtH thất vọngE HẹnGI HẹnK gìL MìnhMN HẹnO hạnh phúcP MìnhQR HẹnSTUY HẹnXC CO Hẹn",
+      "tokens": [
+        "CHAR_A",
+        "CHAR_B",
+        "CHAR_C",
+        "HEN",
+        "CHAR_D",
+        "CHAR_DD",
+        "TAM_BIET",
+        "CHAR_H",
+        "THAT_VONG",
+        "CHAR_E",
+        "HEN",
+        "CHAR_G",
+        "CHAR_I",
+        "HEN",
+        "CHAR_K",
+        "GI",
+        "CHAR_L",
+        "TOI_1",
+        "CHAR_M",
+        "CHAR_N",
+        "HEN",
+        "CHAR_O",
+        "HANH_PHUC",
+        "CHAR_P",
+        "TOI_1",
+        "CHAR_Q",
+        "CHAR_R",
+        "HEN",
+        "CHAR_S",
+        "CHAR_T",
+        "CHAR_U",
+        "CHAR_Y",
+        "HEN",
+        "CHAR_X",
+        "CHAR_C",
+        "CHAR_C",
+        "CHAR_O",
+        "HEN"
+      ]
+    }
+  ],
+  "token_counts": {
+    "CHAR_A": 1,
+    "CHAR_B": 1,
+    "CHAR_C": 3,
+    "HEN": 7,
+    "CHAR_D": 1,
+    "CHAR_DD": 1,
+    "TAM_BIET": 1,
+    "CHAR_H": 1,
+    "THAT_VONG": 1,
+    "CHAR_E": 1,
+    "CHAR_G": 1,
+    "CHAR_I": 1,
+    "CHAR_K": 1,
+    "GI": 1,
+    "CHAR_L": 1,
+    "TOI_1": 2,
+    "CHAR_M": 1,
+    "CHAR_N": 1,
+    "CHAR_O": 2,
+    "HANH_PHUC": 1,
+    "CHAR_P": 1,
+    "CHAR_Q": 1,
+    "CHAR_R": 1,
+    "CHAR_S": 1,
+    "CHAR_T": 1,
+    "CHAR_U": 1,
+    "CHAR_Y": 1,
+    "CHAR_X": 1
+  },
+  "bigram_counts": {
+    "CHAR_A": {
+      "CHAR_B": 1
+    },
+    "CHAR_B": {
+      "CHAR_C": 1
+    },
+    "CHAR_C": {
+      "HEN": 1,
+      "CHAR_C": 1,
+      "CHAR_O": 1
+    },
+    "HEN": {
+      "CHAR_D": 1,
+      "CHAR_G": 1,
+      "CHAR_K": 1,
+      "CHAR_O": 1,
+      "CHAR_S": 1,
+      "CHAR_X": 1
+    },
+    "CHAR_D": {
+      "CHAR_DD": 1
+    },
+    "CHAR_DD": {
+      "TAM_BIET": 1
+    },
+    "TAM_BIET": {
+      "CHAR_H": 1
+    },
+    "CHAR_H": {
+      "THAT_VONG": 1
+    },
+    "THAT_VONG": {
+      "CHAR_E": 1
+    },
+    "CHAR_E": {
+      "HEN": 1
+    },
+    "CHAR_G": {
+      "CHAR_I": 1
+    },
+    "CHAR_I": {
+      "HEN": 1
+    },
+    "CHAR_K": {
+      "GI": 1
+    },
+    "GI": {
+      "CHAR_L": 1
+    },
+    "CHAR_L": {
+      "TOI_1": 1
+    },
+    "TOI_1": {
+      "CHAR_M": 1,
+      "CHAR_Q": 1
+    },
+    "CHAR_M": {
+      "CHAR_N": 1
+    },
+    "CHAR_N": {
+      "HEN": 1
+    },
+    "CHAR_O": {
+      "HANH_PHUC": 1,
+      "HEN": 1
+    },
+    "HANH_PHUC": {
+      "CHAR_P": 1
+    },
+    "CHAR_P": {
+      "TOI_1": 1
+    },
+    "CHAR_Q": {
+      "CHAR_R": 1
+    },
+    "CHAR_R": {
+      "HEN": 1
+    },
+    "CHAR_S": {
+      "CHAR_T": 1
+    },
+    "CHAR_T": {
+      "CHAR_U": 1
+    },
+    "CHAR_U": {
+      "CHAR_Y": 1
+    },
+    "CHAR_Y": {
+      "HEN": 1
+    },
+    "CHAR_X": {
+      "CHAR_C": 1
+    }
+  },
+  "phrase_map": {
+    "ABC HẸNDĐ TẠM BIỆTH THẤT VỌNGE HẸNGI HẸNK GÌL MÌNHMN HẸNO HẠNH PHÚCP MÌNHQR HẸNSTUY HẸNXC CO HẸN": "ABC HẹnDĐ Tạm biệtH thất vọngE HẹnGI HẹnK gìL MìnhMN HẹnO hạnh phúcP MìnhQR HẹnSTUY HẹnXC CO Hẹn"
+  }
+}

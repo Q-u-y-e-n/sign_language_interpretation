@@ -1,0 +1,31 @@
+{
+  "hand_count_map": {
+    "BAN": 1,
+    "BAO_NHIEU": 1,
+    "BAY_GIO": 2,
+    "BUON": 1,
+    "CAM_ON": 2,
+    "CAM_THAY": 1,
+    "GAP": 2,
+    "GI": 1,
+    "HANH_PHUC": 1,
+    "HOI": 1,
+    "HUYEN": 1,
+    "KHO_CHIU": 1,
+    "LAI": 2,
+    "NANG": 1,
+    "NGA": 1,
+    "REST": 1,
+    "SAC": 1,
+    "TAM_BIET": 1,
+    "TEN_LA": 2,
+    "THAT_VONG": 1,
+    "THOAI_MAI": 2,
+    "TOI_1": 1,
+    "TUOI": 2,
+    "VUI": 2,
+    "XIN_CHAO": 2,
+    "XIN_LOI": 2
+  },
+  "data_root": "data\\processed\\dynamic_data"
+}

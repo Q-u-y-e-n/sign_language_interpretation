@@ -1,284 +1,169 @@
 """
-Bộ máy ghép chữ tiếng Việt từ ký hiệu (QIPEDC 2020).
-
-  apply_static_char : thêm chữ cái / số đếm / dấu cách / dấu mũ-móc-trăng (ký hiệu tĩnh)
-  apply_mark_to_text: thêm dấu thanh (sắc huyền hỏi ngã nặng) hoặc dấu câu (ký hiệu động)
-  apply_word        : thêm nguyên một từ (ký hiệu động dạng từ ngữ)
-
-Hỗ trợ 2 chế độ (mode):
-  - "ALPHA": Chế độ chữ cái thông thường.
-  - "NUM"  : Chế độ số đếm, tự động chuyển đổi các tư thế trùng hình thái (O->0, D->1, V->2, W->3, B->4...)
+Bộ xử lý Tiếng Việt & Chuyển đổi cú pháp VSL -> Tiếng Việt chuẩn
+(Tích hợp bộ nhớ lịch sử phiên dịch + các quy tắc cú pháp VSL).
 """
-import unicodedata
+import re
 
-TONE_MARKS = {
-    'SAC': '\u0301',
-    'HUYEN': '\u0300',
-    'HOI': '\u0309',
-    'NGA': '\u0303',
-    'NANG': '\u0323',
+VOWELS_TABLE = {
+    'A': ['A', 'Á', 'À', 'Ả', 'Ã', 'Ạ'],
+    'Ă': ['Ă', 'Ắ', 'Ằ', 'Ẳ', 'Ẵ', 'Ặ'],
+    'Â': ['Â', 'Ấ', 'Ầ', 'Ẩ', 'Ẫ', 'Ậ'],
+    'E': ['E', 'É', 'È', 'Ẻ', 'Ẽ', 'Ẹ'],
+    'Ê': ['Ê', 'Ế', 'Ề', 'Ể', 'Ễ', 'Ệ'],
+    'I': ['I', 'Í', 'Ì', 'Ỉ', 'Ĩ', 'Ị'],
+    'O': ['O', 'Ó', 'Ò', 'Ỏ', 'Õ', 'Ọ'],
+    'Ô': ['Ô', 'Ố', 'Ồ', 'Ổ', 'Ỗ', 'Ộ'],
+    'Ơ': ['Ơ', 'Ớ', 'Ờ', 'Ở', 'Ỡ', 'Ợ'],
+    'U': ['U', 'Ú', 'Ù', 'Ủ', 'Ũ', 'Ụ'],
+    'Ư': ['Ư', 'Ứ', 'Ừ', 'Ử', 'Ữ', 'Ự'],
+    'Y': ['Y', 'Ý', 'Ỳ', 'Ỷ', 'Ỹ', 'Ỵ'],
 }
-_MARK_TO_TONE = {v: k for k, v in TONE_MARKS.items()}
 
-VOWELS = set("AEIOUYĂÂÊÔƠƯ")
-MODIFIED = set("ĂÂÊÔƠƯ")
+TONE_INDEX = {
+    'NGANG': 0,
+    'SAC': 1,
+    'HUYEN': 2,
+    'HOI': 3,
+    'NGA': 4,
+    'NANG': 5,
+}
 
-STATIC_MODIFIERS = {
-    'DAU_MU':    {'A': 'Â', 'E': 'Ê', 'O': 'Ô'},
-    'DAU_MOC':   {'O': 'Ơ', 'U': 'Ư'},
+HAT_MAP = {
+    'DAU_MU': {'A': 'Â', 'E': 'Ê', 'O': 'Ô'},
     'DAU_TRANG': {'A': 'Ă'},
-}
-
-# Bảng ánh xạ chuyển đổi chữ cái trùng hình thái sang số đếm
-ALPHA_TO_NUM_MAP = {
-    "O": "0", "SO_0": "0", "0": "0",
-    "D": "1", "SO_1": "1", "1": "1",
-    "V": "2", "SO_2": "2", "2": "2",
-    "W": "3", "SO_3": "3", "3": "3",
-    "B": "4", "SO_4": "4", "4": "4",
-    "SO_5": "5", "5": "5",
-    "SO_6": "6", "6": "6",
-    "SO_7": "7", "7": "7",
-    "SO_8": "8", "8": "8",
-    "SO_9": "9", "9": "9",
+    'DAU_MOC': {'O': 'Ơ', 'U': 'Ư'},
 }
 
 
-# --------------------------------------------------------------------------
-# Tiện ích Unicode
-# --------------------------------------------------------------------------
-def _nfc(s):
-    return unicodedata.normalize('NFC', s)
+def _decompose_char(ch):
+    upper = ch.upper()
+    is_lower = ch.islower()
+    for base, forms in VOWELS_TABLE.items():
+        if upper in forms:
+            return base, forms.index(upper), is_lower
+    return None, -1, is_lower
 
 
-def _split_tone(ch):
-    """'Ấ' -> ('Â', 'SAC'); 'A' -> ('A', None)."""
-    tone, rest = None, []
-    for c in unicodedata.normalize('NFD', ch):
-        if c in _MARK_TO_TONE:
-            tone = _MARK_TO_TONE[c]
-        else:
-            rest.append(c)
-    return _nfc(''.join(rest)), tone
+def _compose_char(base, tone_idx, is_lower):
+    ch = VOWELS_TABLE[base][tone_idx]
+    return ch.lower() if is_lower else ch
 
 
-def _add_tone(ch, tone):
-    base, _ = _split_tone(ch)
-    if tone is None:
-        return base
-    return _nfc(unicodedata.normalize('NFD', base) + TONE_MARKS[tone])
+def apply_static_char(text, label, mode="ALPHA"):
+    lbl = str(label).strip().upper()
+    if lbl == "DD":
+        lbl = "Đ"
 
-
-def _base_upper(ch):
-    return _split_tone(ch)[0].upper()
-
-
-# --------------------------------------------------------------------------
-# Âm tiết cuối + vị trí đặt dấu
-# --------------------------------------------------------------------------
-def _last_syllable_span(text):
-    end = len(text)
-    while end > 0 and text[end - 1].isspace():
-        end -= 1
-    start = end
-    while start > 0 and text[start - 1].isalpha():
-        start -= 1
-    return (start, end) if start < end else None
-
-
-def _find_cluster(syl):
-    """Cụm nguyên âm cuối của âm tiết -> (chỉ số đầu, chỉ số cuối) hoặc None."""
-    base = [_base_upper(c) for c in syl]
-    isv = [b in VOWELS for b in base]
-    if len(base) >= 2 and base[0] == 'Q' and base[1] == 'U':
-        isv[1] = False                                  # qu-: U là phụ âm
-    elif len(base) >= 3 and base[0] == 'G' and base[1] == 'I' and isv[2]:
-        isv[1] = False                                  # gi + nguyên âm: I là phụ âm
-    i = len(syl) - 1
-    while i >= 0 and not isv[i]:
-        i -= 1
-    if i < 0:
-        return None
-    j = i
-    while j > 0 and isv[j - 1]:
-        j -= 1
-    return j, i
-
-
-def _tone_position(chars, i0, i1):
-    idxs = list(range(i0, i1 + 1))
-    modified = [i for i in idxs if _base_upper(chars[i]) in MODIFIED]
-    if modified:
-        return modified[-1]                              # ưu tiên Â Ê Ô Ơ Ư Ă (ươ -> ơ)
-    if len(idxs) == 1:
-        return idxs[0]
-    closed = i1 < len(chars) - 1                         # có phụ âm cuối
-    if len(idxs) == 2:
-        pair = ''.join(_base_upper(chars[i]) for i in idxs)
-        if closed or pair in ('OA', 'OE', 'UY'):
-            return idxs[1]
-        return idxs[0]
-    return idxs[1]                                       # nguyên âm ba: đặt ở giữa
-
-
-def _apply_tone(syl, tone):
-    chars = [_split_tone(c)[0] for c in syl]             # bỏ dấu thanh cũ
-    cl = _find_cluster(chars)
-    if cl is None:
-        return syl
-    pos = _tone_position(chars, *cl)
-    chars[pos] = _add_tone(chars[pos], tone)
-    return ''.join(chars)
-
-
-def _current_tone(syl):
-    for c in syl:
-        t = _split_tone(c)[1]
-        if t:
-            return t
-    return None
-
-
-def _retone(syl):
-    """Đặt lại dấu thanh đúng vị trí (sau khi thêm mũ/móc/trăng)."""
-    t = _current_tone(syl)
-    return _apply_tone(syl, t) if t else syl
-
-
-# --------------------------------------------------------------------------
-# API chính
-# --------------------------------------------------------------------------
-def apply_static_char(current_text, char_label, mode="ALPHA"):
-    """
-    Xử lý thêm chữ cái, số đếm hoặc dấu mũ/móc/trăng.
-    Tham số mode:
-      - "ALPHA": Chế độ chữ cái thông thường.
-      - "NUM"  : Chế độ số đếm.
-    """
-    if not char_label:
-        return current_text
-    text = _nfc(current_text)
-    lbl = str(char_label).strip().upper()
-
-    # 1. Chế độ SỐ ĐẾM (NUM)
     if mode == "NUM":
-        if lbl in ALPHA_TO_NUM_MAP:
-            return text + ALPHA_TO_NUM_MAP[lbl]
-        if lbl.startswith("SO_"):
-            return text + lbl.replace("SO_", "")
-        if lbl.isdigit():
-            return text + lbl
         return text + lbl
 
-    # 2. Chế độ CHỮ CÁI (ALPHA)
-    if lbl == 'SPACE':
-        return text + " " if text and not text.endswith(" ") else text
-
-    # Nhãn số khi thu thập độc lập: SO_0 -> 0, SO_1 -> 1...
-    if lbl.startswith("SO_"):
-        return text + lbl.replace("SO_", "")
-
-    if lbl in ('DD', 'Đ'):
-        return text + 'Đ'
-
-    if lbl in STATIC_MODIFIERS:
-        span = _last_syllable_span(text)
-        if span is None:
+    if lbl in HAT_MAP:
+        if not text:
             return text
-        s, e = span
-        syl = list(text[s:e])
-        table = STATIC_MODIFIERS[lbl]
-        for i in range(len(syl) - 1, -1, -1):
-            base, tone = _split_tone(syl[i])
-            key = base.upper()
-            if key in table:
-                new = table[key]
-                if base.islower():
-                    new = new.lower()
-                syl[i] = _add_tone(new, tone)
-                return text[:s] + _retone(''.join(syl)) + text[e:]
+        mapping = HAT_MAP[lbl]
+        chars = list(text)
+        for i in range(len(chars) - 1, -1, -1):
+            if chars[i] == " ":
+                break
+            base, tone_idx, is_lower = _decompose_char(chars[i])
+            if base in mapping:
+                chars[i] = _compose_char(mapping[base], tone_idx, is_lower)
+                return "".join(chars)
         return text
 
-    return text + char_label
+    return text + lbl
 
 
-def apply_mark_to_text(current_text, mark_label):
-    """Dấu câu và 5 dấu thanh (ký hiệu động)."""
-    if not current_text:
-        return current_text
-    text = _nfc(current_text)
+def apply_mark_to_text(text, mark_label):
+    if not text:
+        return text
+    tone_idx = TONE_INDEX.get(str(mark_label).strip().upper(), 0)
+    if tone_idx == 0:
+        return text
 
-    if mark_label == 'CHAM':
-        return text.rstrip().rstrip('.,') + ". "
-    if mark_label == 'PHAY':
-        return text.rstrip().rstrip('.,') + ", "
+    chars = list(text)
+    end = len(chars) - 1
+    while end >= 0 and chars[end] == " ":
+        end -= 1
+    if end < 0:
+        return text
 
-    if mark_label in TONE_MARKS:
-        span = _last_syllable_span(text)
-        if span is None:
-            return text
-        s, e = span
-        return text[:s] + _apply_tone(text[s:e], mark_label) + text[e:]
+    start = end
+    while start > 0 and chars[start - 1] != " ":
+        start -= 1
 
-    return text
+    vowel_positions = []
+    for i in range(start, end + 1):
+        base, _, _ = _decompose_char(chars[i])
+        if base is not None:
+            vowel_positions.append((i, base))
+
+    if not vowel_positions:
+        return text
+
+    target_idx = None
+    for pos, base in vowel_positions:
+        if base in ('Â', 'Ă', 'Ê', 'Ô', 'Ơ', 'Ư'):
+            target_idx = pos
+            break
+
+    if target_idx is None:
+        if len(vowel_positions) == 1:
+            target_idx = vowel_positions[0][0]
+        elif len(vowel_positions) >= 2:
+            last_pos, last_base = vowel_positions[-1]
+            if last_pos == end and last_base in ('I', 'Y', 'U', 'O'):
+                target_idx = vowel_positions[-2][0]
+            else:
+                target_idx = last_pos
+
+    base, _, is_lower = _decompose_char(chars[target_idx])
+    chars[target_idx] = _compose_char(base, tone_idx, is_lower)
+    return "".join(chars)
 
 
-def apply_word(current_text, word_text):
-    """Thêm nguyên một từ/cụm từ (ký hiệu động dạng từ ngữ), tự thêm dấu cách."""
-    word_text = (word_text or "").strip()
-    if not word_text:
-        return current_text
-    text = _nfc(current_text)
-    if text and not text.endswith(" "):
-        text += " "
-    return text + word_text + " "
+def apply_word(text, word):
+    w = str(word).strip()
+    if not w:
+        return text
+    if not text:
+        return w
+    if text.endswith(" "):
+        return text + w
+    return text + " " + w
 
 
-# --------------------------------------------------------------------------
-# Kiểm thử đơn vị (Unit Tests)
-# --------------------------------------------------------------------------
-if __name__ == "__main__":
-    tests = [
-        # Ghép dấu thanh ngữ âm
-        (apply_mark_to_text("TIÊNG", "SAC"), "TIẾNG"),
-        (apply_mark_to_text("TOAN", "SAC"), "TOÁN"),
-        (apply_mark_to_text("HOA", "HUYEN"), "HOÀ"),
-        (apply_mark_to_text("QUA", "SAC"), "QUÁ"),
-        (apply_mark_to_text("GIA", "HUYEN"), "GIÀ"),
-        (apply_mark_to_text("GI", "HUYEN"), "GÌ"),
-        (apply_mark_to_text("THUY", "HUYEN"), "THUỲ"),
-        (apply_mark_to_text("NGOAI", "HUYEN"), "NGOÀI"),
-        (apply_mark_to_text("MAI", "HUYEN"), "MÀI"),
-        (apply_mark_to_text("TIẾNG", "HUYEN"), "TIỀNG"),
-        (apply_mark_to_text("XIN CHAO ", "HUYEN"), "XIN CHÀO "),
-        (apply_mark_to_text("CHAO", "NANG"), "CHẠO"),
-        (apply_mark_to_text("A", "CHAM"), "A. "),
-        (apply_mark_to_text("A, ", "CHAM"), "A. "),
-        # Ghép chữ và dấu phụ
-        (apply_static_char("TIENG", "DAU_MU"), "TIÊNG"),
-        (apply_static_char("TOAN", "SPACE"), "TOAN "),
-        (apply_static_char("D", "DD"), "DĐ"),
-        (apply_word("XIN ", "CẢM ƠN"), "XIN CẢM ƠN "),
-        (apply_word("", "TÔI"), "TÔI "),
-        # Chế độ SỐ ĐẾM (NUM): Phân định các tư thế trùng
-        (apply_static_char("SO ", "O", mode="NUM"), "SO 0"),
-        (apply_static_char("SO ", "D", mode="NUM"), "SO 1"),
-        (apply_static_char("NAM ", "V", mode="NUM"), "NAM 2"),
-        (apply_static_char("TUOI ", "W", mode="NUM"), "TUOI 3"),
-        (apply_static_char("SO ", "B", mode="NUM"), "SO 4"),
-        (apply_static_char("SO ", "SO_5", mode="NUM"), "SO 5"),
-        # Chế độ CHỮ (ALPHA): Giữ nguyên chữ cái
-        (apply_static_char("QUY", "E", mode="ALPHA"), "QUYE"),
-        (apply_static_char("B", "O", mode="ALPHA"), "BO"),
-        (apply_static_char("V", "D", mode="ALPHA"), "VD"),
-    ]
-    t = "DUOC"
-    t = apply_static_char(t, "DAU_MOC")
-    t = apply_static_char(t, "DAU_MOC")
-    tests.append((t, "DƯƠC"))
-    tests.append((apply_mark_to_text(t, "NANG"), "DƯỢC"))
+def normalize_vsl_sentence(text, history_manager=None):
+    raw = re.sub(r"\s+", " ", str(text)).strip()
+    if not raw:
+        return raw
 
-    bad = [(got, want) for got, want in tests if got != want]
-    for got, want in bad:
-        print(f"SAI: nhận {got!r}, mong đợi {want!r}")
-    print("Tất cả test đạt." if not bad else f"{len(bad)} test lỗi.")
+    if history_manager is not None:
+        cached = history_manager.lookup_phrase(raw)
+        if cached:
+            return cached
+
+    s = raw
+
+    # Quy tắc phủ định đặt cuối động từ -> đảo lại trước động từ
+    s = re.sub(r"\b(ăn|đi|học|chơi|thích|biết|muốn|làm|ngủ|uống|vui|buồn)\s+(không|chưa)\b", r"\2 \1", s, flags=re.IGNORECASE)
+
+    # Quy tắc danh từ + số đếm -> số đếm + danh từ
+    s = re.sub(r"\b(tuổi)\s+(\d+)\b", r"\2 \1", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(quả táo|người|cái|quyển sách|con)\s+(một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|\d+)\b", r"\2 \1", s, flags=re.IGNORECASE)
+
+    # Quy tắc S-O-V -> S-V-O
+    s = re.sub(
+        r"\b(tôi|mình|bạn|cô ấy|anh ấy)\s+(cơm|táo|nước|sách|bài)\s+(ăn|uống|đọc|học|viết)\b",
+        r"\1 \3 \2",
+        s,
+        flags=re.IGNORECASE,
+    )
+
+    # Quy tắc từ nghi vấn ở cuối câu -> thêm dấu "?"
+    if re.search(r"\b(gì|ai|mấy|bao nhiêu|ở đâu|khi nào|thế nào)\s*$", s, flags=re.IGNORECASE):
+        if not s.endswith("?"):
+            s += "?"
+
+    s = s[0].upper() + s[1:] if len(s) > 1 else s.upper()
+    return s

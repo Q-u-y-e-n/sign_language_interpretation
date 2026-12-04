@@ -87,17 +87,106 @@
         "XIN_CHAO": {
             "name": "Xin chào",
             "type": "word",
-            "text": "Xin chào"
+            "text": "Xin chào",
+            "hands": 2
         },
         "CAM_ON": {
             "name": "Cảm ơn",
             "type": "word",
-            "text": "Cảm ơn"
+            "text": "Cảm ơn",
+            "hands": 2
+        },
+        "TUOI": {
+            "name": "Tuổi",
+            "type": "word",
+            "text": "Tuổi",
+            "hands": 2
+        },
+        "GAP": {
+            "name": "Gặp",
+            "type": "word",
+            "text": "Gặp",
+            "hands": 2
+        },
+        "LAI": {
+            "name": "Lại",
+            "type": "word",
+            "text": "Lại",
+            "hands": 2
+        },
+        "BAY_GIO": {
+            "name": "bây giờ",
+            "type": "word",
+            "text": "bây giờ",
+            "hands": 2
+        },
+        "CAM_THAY": {
+            "name": "cảm thấy",
+            "type": "word",
+            "text": "cảm thấy"
+        },
+        "VUI": {
+            "name": "Vui",
+            "type": "word",
+            "text": "Vui",
+            "hands": 2
+        },
+        "BUON": {
+            "name": "buồn",
+            "type": "word",
+            "text": "buồn"
+        },
+        "HANH_PHUC": {
+            "name": "hạnh phúc",
+            "type": "word",
+            "text": "hạnh phúc",
+            "hands": 1
+        },
+        "THAT_VONG": {
+            "name": "thất vọng",
+            "type": "word",
+            "text": "thất vọng"
+        },
+        "THOAI_MAI": {
+            "name": "thoải mái",
+            "type": "word",
+            "text": "thoải mái"
+        },
+        "KHO_CHIU": {
+            "name": "khó chịu",
+            "type": "word",
+            "text": "khó chịu"
+        },
+        "XIN_LOI": {
+            "name": "Xin lỗi",
+            "type": "word",
+            "text": "Xin lỗi",
+            "hands": 2
         },
         "TAM_BIET": {
             "name": "Tạm biệt",
             "type": "word",
             "text": "Tạm biệt"
+        },
+        "BAN": {
+            "name": "Bạn",
+            "type": "word",
+            "text": "Bạn"
+        },
+        "GI": {
+            "name": "gì",
+            "type": "word",
+            "text": "gì"
+        },
+        "BAO_NHIEU": {
+            "name": "Bao nhiêu",
+            "type": "word",
+            "text": "Bao nhiêu"
+        },
+        "HEN": {
+            "name": "Hẹn",
+            "type": "word",
+            "text": "Hẹn"
         },
         "TOI_1": {
             "name": "Mình",
@@ -117,7 +206,8 @@
         "TEN_LA": {
             "name": "Tên là",
             "type": "word",
-            "text": "Tên là"
+            "text": "Tên là",
+            "hands": 2
         }
     }
 }

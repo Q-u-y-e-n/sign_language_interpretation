@@ -1,211 +1,130 @@
 """
-Train model KÝ HIỆU ĐỘNG (dấu thanh + dấu câu + từ ngữ + REST).
-
-Chạy từ thư mục gốc:
-    python src/models/train_dynamic.py                  # train từ data/processed/dynamic_data
-    python src/models/train_dynamic.py --import-videos  # nhập thêm video cũ trong data/raw/dynamic_videos rồi train
-    python src/models/train_dynamic.py --aug 20         # tăng số mẫu augment trên mỗi mẫu gốc
-
-Quy trình: nội suy frame mất tay -> cắt phần đứng yên -> trích đặc trưng quỹ đạo + hình dạng
--> augment (chỉ trên tập train) -> SVM RBF. Đánh giá bằng cross-validation theo MẪU GỐC
-(augment không bao giờ lọt vào tập test), rồi train lại trên toàn bộ dữ liệu để lưu.
+Huấn luyện mô hình nhận diện cử chỉ động (357 chiều) & Tự động sinh metadata 1 tay / 2 tay
+từ chính dữ liệu mẫu (tự động nhận diện mọi định dạng file trong data/processed/dynamic_data).
+Chạy: python src/models/train_dynamic.py
 """
 import os
 import sys
+import json
 import glob
 import pickle
 import argparse
 import numpy as np
-import pandas as pd
-from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.metrics import accuracy_score, classification_report
 
 sys.path.append(os.path.abspath("."))
 from src.preprocessing.dynamic_features import (
-    FRAME_DIM, MIN_SEG_FRAMES, fill_missing, trim_segment,
-    sequence_features, augment_sequence, landmarks_to_frame,
+    load_sequence_with_hand_info, finalize_segment, augment_sequence,
+    find_dynamic_data_dir,
 )
-from src.utils.helpers import (
-    DYNAMIC_DIR, RAW_VIDEO_DIR, DYNAMIC_MODEL_PATH, DYNAMIC_SCALER_PATH,
-    ensure_dir, create_hands,
-)
+from src.utils.helpers import DYNAMIC_MODEL_PATH, DYNAMIC_SCALER_PATH
 
-SEED = 42
+DYNAMIC_META_PATH = os.path.join("saved_models", "dynamic_meta.json")
 
 
-# --------------------------------------------------------------------------
-# Nhập video cũ -> .npy (video cũ đã được lật gương lúc thu nên KHÔNG lật lại)
-# --------------------------------------------------------------------------
-def import_videos(force=False):
-    import cv2
-    if not os.path.isdir(RAW_VIDEO_DIR):
-        print(f"[Bỏ qua] Không có thư mục {RAW_VIDEO_DIR}")
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", type=str, default=None, help="Đường dẫn thư mục dữ liệu động (tùy chọn)")
+    parser.add_argument("--exclude", nargs="*", default=[], help="Các nhãn bỏ qua nếu cần")
+    parser.add_argument("--aug", type=int, default=12, help="Số mẫu tăng cường trên mỗi mẫu gốc")
+    args = parser.parse_args()
+
+    exclude_set = {x.strip().upper() for x in args.exclude}
+    data_root = args.data_dir or find_dynamic_data_dir()
+    if data_root is None or not os.path.isdir(data_root):
+        print("[Lỗi] Không tự động tìm thấy thư mục dữ liệu động. Hãy truyền --data-dir <đường_dẫn>.")
         return
-    total = 0
-    for label in sorted(os.listdir(RAW_VIDEO_DIR)):
-        vdir = os.path.join(RAW_VIDEO_DIR, label)
-        if not os.path.isdir(vdir):
+
+    print(f"-> Đang sử dụng thư mục dữ liệu: {data_root}\n")
+    rng = np.random.default_rng(42)
+    X_orig, y_orig = [], []
+    X_all, y_all = [], []
+    hand_count_meta = {}
+
+    print("Số mẫu mỗi nhãn & số bàn tay tự nhận diện từ dữ liệu:")
+    for entry in sorted(os.listdir(data_root)):
+        label_dir = os.path.join(data_root, entry)
+        if not os.path.isdir(label_dir):
             continue
-        out_dir = ensure_dir(os.path.join(DYNAMIC_DIR, label))
-        for f in sorted(glob.glob(os.path.join(vdir, "*.mp4"))):
-            stem = os.path.splitext(os.path.basename(f))[0]
-            out = os.path.join(out_dir, (stem if stem.startswith("seq_") else "old_" + stem) + ".npy")
-            if os.path.exists(out) and not force:
-                continue
-            cap = cv2.VideoCapture(f)
-            frames = []
-            with create_hands() as hands:
-                while True:
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    h, w = frame.shape[:2]
-                    res = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                    frames.append(landmarks_to_frame(res.multi_hand_landmarks[0], w / h)
-                                  if res.multi_hand_landmarks else None)
-            cap.release()
-            seq = fill_missing(frames)
-            if seq is None:
-                print(f"[Bỏ qua] {label}/{os.path.basename(f)}: không thấy tay")
-                continue
-            # lưu bản THÔ (có NaN) để quá trình train tự nội suy giống mọi mẫu khác
-            raw = np.array([np.full(FRAME_DIM, np.nan, dtype=np.float32) if fr is None else fr for fr in frames],
-                           dtype=np.float32)
-            np.save(out, raw)
-            total += 1
-    print(f"-> Đã nhập {total} video thành .npy")
-
-
-# --------------------------------------------------------------------------
-# Dữ liệu
-# --------------------------------------------------------------------------
-def load_samples():
-    samples, bad_format, too_short = [], 0, 0
-    if not os.path.isdir(DYNAMIC_DIR):
-        return samples
-    for label in sorted(os.listdir(DYNAMIC_DIR)):
-        ldir = os.path.join(DYNAMIC_DIR, label)
-        if not os.path.isdir(ldir):
+        lbl = entry.strip().upper()
+        if lbl in exclude_set:
             continue
-        
-        # Tìm cả file .npy và .pkl
-        files = sorted(glob.glob(os.path.join(ldir, "*.npy")) + glob.glob(os.path.join(ldir, "*.pkl")))
-        for f in files:
-            if f.endswith(".npy"):
-                arr = np.load(f)
-            else:
-                with open(f, "rb") as pkl_f:
-                    data = pickle.load(pkl_f)
-                arr = np.array(data, dtype=np.float32)
 
-            # Nếu dữ liệu 84 chiều (2 tay), lấy 42 chiều tay chính hoặc co về FRAME_DIM để khớp hàm trích đặc trưng
-            if arr.ndim == 2 and arr.shape[1] > FRAME_DIM:
-                arr = arr[:, :FRAME_DIM]
+        files = sorted(glob.glob(os.path.join(label_dir, "*")))
+        raw_seqs = []
+        hand_votes = []
+        for fp in files:
+            seq, n_hands = load_sequence_with_hand_info(fp)
+            if seq is not None:
+                raw_seqs.append(seq)
+                hand_votes.append(n_hands)
 
-            if arr.ndim != 2 or arr.shape[1] != FRAME_DIM:
-                bad_format += 1
-                continue
-            seq = fill_missing(arr)
-            if seq is None or len(trim_segment(seq)) < MIN_SEG_FRAMES:
-                too_short += 1
-                continue
-            samples.append((label, seq))
-            
-    if bad_format:
-        print(f"[Cảnh báo] Bỏ qua {bad_format} file sai định dạng.")
-    if too_short:
-        print(f"[Cảnh báo] Bỏ qua {too_short} mẫu quá ngắn / mất tay.")
-    return samples
+        if not raw_seqs:
+            # In chẩn đoán nếu thư mục có file nhưng không đọc được để kiểm tra ngay
+            if files:
+                sample_ext = os.path.splitext(files[0])[1]
+                print(f"  [Bỏ qua] {lbl:<14} ({len(files)} file {sample_ext} không đúng cấu trúc chuỗi)")
+            continue
 
-def build_features(samples, aug_per_sample):
-    rng = np.random.default_rng(SEED)
-    base, aug = [], []
-    for _, seq in samples:
-        base.append(sequence_features(trim_segment(seq)))
-        aug.append([sequence_features(trim_segment(augment_sequence(seq, rng)))
-                    for _ in range(aug_per_sample)])
-    return np.array(base), np.array(aug)      # (N, D), (N, A, D)
+        inferred_hands = 2 if (sum(1 for h in hand_votes if h >= 2) / len(hand_votes)) >= 0.40 else 1
+        hand_count_meta[lbl] = inferred_hands
+        print(f"  {lbl:<14} {len(raw_seqs):>3} mẫu  |  {inferred_hands} tay (tự động)")
 
+        for seq in raw_seqs:
+            feat = finalize_segment(seq)
+            if feat is not None:
+                X_orig.append(feat)
+                y_orig.append(lbl)
+                X_all.append(feat)
+                y_all.append(lbl)
 
-def make_clf(probability):
-    return SVC(C=10, kernel="rbf", gamma="scale", class_weight="balanced",
-               probability=probability, random_state=SEED)
+            for _ in range(args.aug):
+                aug_seq = augment_sequence(seq, rng)
+                aug_feat = finalize_segment(aug_seq)
+                if aug_feat is not None:
+                    X_all.append(aug_feat)
+                    y_all.append(lbl)
 
-
-def assemble_train(Xb, Xa, y, idx):
-    a = Xa.shape[1]
-    X = np.vstack([Xb[idx], Xa[idx].reshape(-1, Xb.shape[1])])
-    yy = np.concatenate([y[idx], np.repeat(y[idx], a)])
-    return X, yy
-
-
-def cross_validate(Xb, Xa, y):
-    labels = sorted(set(y))
-    n_splits = min(5, min(int((y == l).sum()) for l in labels))
-    if n_splits < 2:
-        print("[Cảnh báo] Có nhãn chỉ có 1 mẫu, bỏ qua cross-validation.")
+    if not X_orig:
+        print("[Lỗi] Không trích xuất được mẫu hợp lệ nào!")
         return
-    pred = np.empty(len(y), dtype=object)
-    for tr, te in StratifiedKFold(n_splits, shuffle=True, random_state=SEED).split(Xb, y):
-        Xtr, ytr = assemble_train(Xb, Xa, y, tr)
-        sc = StandardScaler().fit(Xtr)
-        clf = make_clf(False).fit(sc.transform(Xtr), ytr)
-        pred[te] = clf.predict(sc.transform(Xb[te]))
-    print(f"\n-> ĐỘ CHÍNH XÁC (cross-validation {n_splits}-fold trên mẫu gốc): {accuracy_score(y, pred) * 100:.2f}%\n")
-    print(classification_report(y, pred, zero_division=0))
-    cm = confusion_matrix(y, pred, labels=labels)
-    print("Ma trận nhầm lẫn (hàng = thật, cột = đoán):")
-    print(pd.DataFrame(cm, index=labels, columns=labels).to_string())
 
+    X_orig = np.asarray(X_orig, dtype=np.float32)
+    y_orig = np.asarray(y_orig)
+    X_all = np.asarray(X_all, dtype=np.float32)
+    y_all = np.asarray(y_all)
 
-def train(aug_per_sample):
-    samples = load_samples()
-    if not samples:
-        print(f"[Lỗi] Chưa có dữ liệu trong {DYNAMIC_DIR}. Hãy chạy collect_dynamic_video.py "
-              f"hoặc thêm --import-videos.")
-        return
-    y = np.array([s[0] for s in samples])
-    counts = pd.Series(y).value_counts().sort_index()
-    print("Số mẫu mỗi nhãn:")
-    print(counts.to_string())
-    if len(counts) < 2:
-        print("[Lỗi] Cần ít nhất 2 nhãn (nhớ thu cả REST).")
-        return
-    if "REST" not in counts.index:
-        print("[Cảnh báo] Chưa có nhãn REST: model sẽ coi mọi chuyển động là một ký hiệu!")
-    low = counts[counts < 20]
-    if len(low):
-        print(f"[Cảnh báo] Nhãn ít mẫu (<20): {list(low.index)}")
+    print(f"\nMẫu gốc: {len(X_orig)} ({len(hand_count_meta)} lớp), số chiều đặc trưng: {X_orig.shape[1]}, augment: {args.aug}/mẫu")
 
-    print("\nĐang trích đặc trưng + augment...")
-    Xb, Xa = build_features(samples, aug_per_sample)
-    print(f"Mẫu gốc: {len(Xb)}, số chiều: {Xb.shape[1]}, augment: {aug_per_sample}/mẫu")
+    scaler = StandardScaler()
+    X_orig_sc = scaler.fit_transform(X_orig)
+    base_clf = CalibratedClassifierCV(SVC(kernel="rbf", C=6.0, gamma="scale", class_weight="balanced"), cv=3)
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    y_pred = cross_val_predict(base_clf, X_orig_sc, y_orig, cv=skf)
+    acc = accuracy_score(y_orig, y_pred)
+    print(f"\n-> ĐỘ CHÍNH XÁC (cross-validation 5-fold trên mẫu gốc): {acc*100:.2f}%\n")
+    print(classification_report(y_orig, y_pred))
 
-    cross_validate(Xb, Xa, y)
+    print("Đang train mô hình cuối cùng trên toàn bộ dữ liệu...")
+    final_scaler = StandardScaler()
+    X_all_sc = final_scaler.fit_transform(X_all)
+    final_model = CalibratedClassifierCV(SVC(kernel="rbf", C=6.0, gamma="scale", class_weight="balanced"), cv=3)
+    final_model.fit(X_all_sc, y_all)
 
-    print("\nĐang train mô hình cuối trên toàn bộ dữ liệu...")
-    all_idx = np.arange(len(y))
-    Xtr, ytr = assemble_train(Xb, Xa, y, all_idx)
-    scaler = StandardScaler().fit(Xtr)
-    clf = make_clf(True).fit(scaler.transform(Xtr), ytr)
-
-    ensure_dir(os.path.dirname(DYNAMIC_MODEL_PATH))
+    os.makedirs("saved_models", exist_ok=True)
     with open(DYNAMIC_MODEL_PATH, "wb") as f:
-        pickle.dump(clf, f)
+        pickle.dump(final_model, f)
     with open(DYNAMIC_SCALER_PATH, "wb") as f:
-        pickle.dump(scaler, f)
-    print(f"-> Đã lưu {DYNAMIC_MODEL_PATH} và {DYNAMIC_SCALER_PATH}")
-    print(f"-> Các lớp: {list(clf.classes_)}")
+        pickle.dump(final_scaler, f)
+    with open(DYNAMIC_META_PATH, "w", encoding="utf-8") as f:
+        json.dump({"hand_count_map": hand_count_meta, "data_root": data_root}, f, ensure_ascii=False, indent=2)
+
+    print(f"-> Đã lưu thành công {DYNAMIC_MODEL_PATH}, {DYNAMIC_SCALER_PATH} và {DYNAMIC_META_PATH}")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--import-videos", action="store_true", help="nhập video trong data/raw/dynamic_videos")
-    ap.add_argument("--force", action="store_true", help="trích lại landmark kể cả khi đã có .npy")
-    ap.add_argument("--aug", type=int, default=12, help="số mẫu augment trên mỗi mẫu gốc")
-    args = ap.parse_args()
-    if args.import_videos:
-        import_videos(force=args.force)
-    train(args.aug)
+    main()

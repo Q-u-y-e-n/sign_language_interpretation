@@ -1,293 +1,371 @@
 """
-Tiện ích dùng chung cho hệ thống nhận diện ngôn ngữ ký hiệu tiếng Việt (QIPEDC 2020).
-- Phân định chuẩn xác tuyệt đối các cặp dễ nhầm lẫn:
-  + H: 3 ngón (Cái + Trỏ + Giữa dựng mở, Áp út + Út gập).
-  + V: 2 ngón (Trỏ + Giữa dựng xòe chữ V, ngón Cái gập).
-  + U: 2 ngón (Trỏ + Giữa dựng khép sát song song).
-  + R: 2 ngón (Trỏ + Giữa bắt chéo).
-  + T vs P: T là ngón trỏ gập đè ngón cái, P là ngón trỏ duỗi thẳng ngón giữa gập ngang.
-  + D vs Đ: D ngón cái chụm đầu ngón, Đ ngón cái gạch ngang thân ngón trỏ.
+Các hàm tiện ích dùng chung cho toàn bộ hệ thống nhận diện ngôn ngữ ký hiệu tiếng Việt.
+- Tự động phát hiện và bỏ qua OBS Virtual Camera (dựa trên ảnh tĩnh tuyệt đối + nền xanh OBS).
+- Thử tuần tự cả 3 backend (mặc định CAP_ANY, CAP_DSHOW, CAP_MSMF) để mở đúng webcam thật.
+- Chuẩn hóa đường dẫn model, cấu hình nhãn.
+- Gộp các nhãn trùng ký hiệu (O/SO_0, D/SO_1, V/SO_2, W/SO_3, B/SO_4, Y/SO_6) về MỘT nhãn chuẩn.
+- Hậu xử lý hình học bàn tay tĩnh cho các cặp chữ dễ nhầm (U/V/H/R, D/L, I/Y, C/O, M/N),
+  có hiệu chỉnh tỉ lệ khung hình và "vùng chết" (không chắc thì giữ nguyên kết quả của model).
 """
-
 import os
 import json
-import time
 import math
-from functools import lru_cache
-
+import time
 import cv2
 import numpy as np
+import mediapipe as mp
 from PIL import Image, ImageDraw, ImageFont
 
-# ---------------------------------------------------------
-# 1. MEDIAPIPE IMPORT
-# ---------------------------------------------------------
-try:
-    import mediapipe as mp
-    mp_hands = mp.solutions.hands
-    mp_drawing = mp.solutions.drawing_utils
-except (AttributeError, ImportError):
+STATIC_MODEL_PATH = os.path.join("saved_models", "static_model.pkl")
+DYNAMIC_MODEL_PATH = os.path.join("saved_models", "dynamic_model.pkl")
+DYNAMIC_SCALER_PATH = os.path.join("saved_models", "dynamic_scaler.pkl")
+
+mp_hands = mp.solutions.hands
+mp_drawing = mp.solutions.drawing_utils
+
+
+# =====================================================================
+# NHÃN KÝ HIỆU TĨNH: GỘP NHÃN TRÙNG, NHÓM DỄ NHẦM
+# =====================================================================
+# Các nhãn dưới đây là CÙNG MỘT hình tay (chữ cái trùng số đếm).
+SIGN_ALIAS = {
+    "SO_0": "O",
+    "SO_1": "D",
+    "SO_2": "V",
+    "SO_3": "W",
+    "SO_4": "B",
+    "SO_6": "Y",
+}
+
+# Nhãn chuẩn -> chữ số (dùng cho chế độ SỐ ĐẾM)
+SIGN_TO_DIGIT = {
+    "O": "0", "D": "1", "V": "2", "W": "3", "B": "4",
+    "SO_5": "5", "Y": "6", "SO_7": "7", "SO_8": "8", "SO_9": "9",
+}
+
+# Ký hiệu chỉ dùng cho số, không có chữ cái tương ứng
+DIGIT_ONLY_SIGNS = {"SO_5", "SO_7", "SO_8", "SO_9"}
+
+# Các nhóm dễ nhầm (đã dùng nhãn chuẩn, không còn SO_x)
+CONFUSABLE_GROUPS = [
+    {"U", "V", "H", "R"},
+    {"T", "P"},
+    {"D", "DD", "L"},
+    {"M", "N"},
+    {"I", "Y"},
+    {"C", "O"},
+]
+
+# ---- Ngưỡng hình học (điểm khởi đầu, cần tinh chỉnh theo dữ liệu thật của bạn) ----
+H_AXIS_RATIO = 1.35        # trục 2 ngón nằm ngang -> H
+UV_R_CROSS_MAX = 0.35      # khoảng cách ngang 2 đầu ngón <= ngưỡng -> hai ngón bắt chéo (R)
+UV_U_MIN, UV_U_MAX = 0.65, 1.20   # 2 ngón khép -> U
+UV_V_MIN = 1.50            # 2 ngón tách rộng -> V
+L_ANGLE_MIN = 65.0         # góc ngón cái - ngón trỏ >= -> L (ngón cái dang ngang)
+D_ANGLE_MAX = 45.0         # góc <= -> D (ngón cái chụm về các ngón còn lại)
+Y_THUMB_MIN = 0.75         # ngón cái dang xa lòng bàn tay -> Y
+I_THUMB_MAX = 0.55         # ngón cái gập sát lòng bàn tay -> I
+O_GAP_MAX = 0.22           # đầu ngón cái chạm đầu ngón trỏ -> O
+C_GAP_MIN = 0.40           # hở rõ -> C
+M_T_MIN = 0.66             # ngón cái nằm về phía ngón út -> M (3 ngón phủ)
+N_T_MAX = 0.50             # ngón cái nằm về phía ngón trỏ -> N (2 ngón phủ)
+
+
+def canonical_sign(label):
+    """Đưa mọi nhãn về dạng chuẩn: 'SO_2'/'2'/'V' -> 'V', 'Đ' -> 'DD', '5' -> 'SO_5'."""
+    key = str(label).strip().upper()
+    if key == "Đ":
+        key = "DD"
+    if key.isdigit():
+        key = "SO_" + key
+    return SIGN_ALIAS.get(key, key)
+
+
+def group_of(label):
+    key = canonical_sign(label)
+    for g in CONFUSABLE_GROUPS:
+        if key in g:
+            return g
+    return {key}
+
+
+def merge_probabilities(classes, proba):
+    """
+    Cộng dồn xác suất của các nhãn trùng ký hiệu về nhãn chuẩn.
+    Ví dụ V=0.30, SO_2=0.30, U=0.40 -> V=0.60, U=0.40 (trước đây argmax chọn nhầm U).
+    """
+    merged = {}
+    for c, p in zip(classes, proba):
+        k = canonical_sign(c)
+        merged[k] = merged.get(k, 0.0) + float(p)
+    return merged
+
+
+def geometry_metrics(landmarks, aspect=1.0):
+    """
+    Các số đo hình học của một bàn tay (đã nhân tỉ lệ khung hình cho trục x
+    để khoảng cách ngang/dọc không bị méo).
+    """
+    lm = landmarks
+
+    def P(i):
+        return (lm[i].x * aspect, lm[i].y)
+
+    def vec(a, b):
+        pa, pb = P(a), P(b)
+        return (pb[0] - pa[0], pb[1] - pa[1])
+
+    def dist(a, b):
+        v = vec(a, b)
+        return math.hypot(v[0], v[1])
+
+    def dot(u, v):
+        return u[0] * v[0] + u[1] * v[1]
+
+    def ext(tip, pip, ratio=1.15):
+        return dist(tip, 0) > dist(pip, 0) * ratio
+
+    def curled(tip, pip, ratio=1.10):
+        return dist(tip, 0) < dist(pip, 0) * ratio
+
+    hand_size = max(dist(0, 9), 1e-4)
+    m = {
+        "idx_ext": ext(8, 6),
+        "mid_ext": ext(12, 10),
+        "pinky_ext": ext(20, 18),
+        "idx_curled": curled(8, 6),
+        "mid_curled": curled(12, 10),
+        "ring_curled": curled(16, 14),
+    }
+
+    # Trục của cặp ngón trỏ + giữa
+    tip_mid = ((P(8)[0] + P(12)[0]) / 2, (P(8)[1] + P(12)[1]) / 2)
+    mcp_mid = ((P(5)[0] + P(9)[0]) / 2, (P(5)[1] + P(9)[1]) / 2)
+    m["axis_dx"] = tip_mid[0] - mcp_mid[0]
+    m["axis_dy"] = tip_mid[1] - mcp_mid[1]
+
+    # Độ tách ngang giữa 2 đầu ngón trỏ/giữa, đo theo khoảng cách 2 khớp gốc (5-9)
+    lat = vec(5, 9)
+    lat_len2 = dot(lat, lat)
+    if lat_len2 > 1e-10:
+        m["uv_ratio"] = (dot(vec(5, 12), lat) - dot(vec(5, 8), lat)) / lat_len2
+    else:
+        m["uv_ratio"] = 0.0
+
+    # Góc giữa hướng ngón trỏ (5->8) và hướng ngón cái (2->4)
+    v1, v2 = vec(5, 8), vec(2, 4)
+    n = math.hypot(*v1) * math.hypot(*v2)
+    if n > 1e-10:
+        cosang = max(-1.0, min(1.0, dot(v1, v2) / n))
+        m["angle_ld"] = math.degrees(math.acos(cosang))
+    else:
+        m["angle_ld"] = 0.0
+
+    # Khoảng cách đầu ngón cái tới tâm lòng bàn tay
+    cx = sum(P(i)[0] for i in (0, 5, 9, 13, 17)) / 5
+    cy = sum(P(i)[1] for i in (0, 5, 9, 13, 17)) / 5
+    m["thumb_d"] = math.hypot(P(4)[0] - cx, P(4)[1] - cy) / hand_size
+
+    # Khoảng hở giữa đầu ngón cái và đầu ngón trỏ
+    m["gap"] = dist(4, 8) / hand_size
+
+    # Vị trí đầu ngón cái dọc theo đường khớp gốc 5 -> 17
+    base = vec(5, 17)
+    b2 = dot(base, base)
+    m["t_mn"] = dot(vec(5, 4), base) / b2 if b2 > 1e-10 else 0.5
+
+    return m
+
+
+def refine_static_label(landmarks, top_label, aspect=1.0):
+    """
+    Tinh chỉnh hình học cho các cặp chữ tĩnh dễ nhầm. Chỉ đổi nhãn TRONG CÙNG NHÓM,
+    và chỉ khi số đo nằm rõ ràng ở một phía; vùng lưng chừng giữ nguyên nhãn của model.
+    """
+    lbl = canonical_sign(top_label)
+    if landmarks is None:
+        return lbl
+
     try:
-        import mediapipe.python.solutions.hands as mp_hands
-        import mediapipe.python.solutions.drawing_utils as mp_drawing
-    except ImportError as exc:
-        raise ImportError("Không thể import MediaPipe Hands.") from exc
-
-
-# ---------------------------------------------------------
-# 2. PATH CONFIGURATION
-# ---------------------------------------------------------
-STATIC_CSV_PATH = "data/processed/vietnamese_alphabet_landmarks.csv"
-DYNAMIC_DIR = "data/processed/dynamic_data"
-RAW_VIDEO_DIR = "data/raw/dynamic_videos"
-SAVED_DIR = "saved_models"
-STATIC_MODEL_PATH = os.path.join(SAVED_DIR, "static_model.pkl")
-DYNAMIC_MODEL_PATH = os.path.join(SAVED_DIR, "dynamic_model.pkl")
-DYNAMIC_SCALER_PATH = os.path.join(SAVED_DIR, "dynamic_scaler.pkl")
-LABELS_CONFIG_PATH = "labels_config.json"
-
-
-def ensure_dir(path):
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
-def load_labels_config(path=LABELS_CONFIG_PATH):
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as file:
-            return json.load(file)
+        m = geometry_metrics(landmarks, aspect)
     except Exception:
-        return {}
+        return lbl
+
+    if lbl in ("U", "V", "H", "R"):
+        if m["idx_ext"] and m["mid_ext"] and m["ring_curled"]:
+            if abs(m["axis_dx"]) > abs(m["axis_dy"]) * H_AXIS_RATIO:
+                return "H"
+            r = m["uv_ratio"]
+            if r <= UV_R_CROSS_MAX and lbl in ("R", "U"):
+                return "R"
+            if r >= UV_V_MIN:
+                return "V"
+            if UV_U_MIN <= r <= UV_U_MAX:
+                return "U"
+        return lbl
+
+    if lbl in ("D", "DD", "L"):
+        if m["idx_ext"] and m["mid_curled"]:
+            if m["angle_ld"] >= L_ANGLE_MIN:
+                return "L"
+            if m["angle_ld"] <= D_ANGLE_MAX:
+                return "D" if lbl == "L" else lbl
+        return lbl
+
+    if lbl in ("I", "Y"):
+        if m["pinky_ext"] and m["idx_curled"] and m["mid_curled"] and m["ring_curled"]:
+            if m["thumb_d"] >= Y_THUMB_MIN:
+                return "Y"
+            if m["thumb_d"] <= I_THUMB_MAX:
+                return "I"
+        return lbl
+
+    if lbl in ("C", "O"):
+        if m["gap"] <= O_GAP_MAX:
+            return "O"
+        if m["gap"] >= C_GAP_MIN:
+            return "C"
+        return lbl
+
+    if lbl in ("M", "N"):
+        if m["t_mn"] >= M_T_MIN:
+            return "M"
+        if m["t_mn"] <= N_T_MAX:
+            return "N"
+        return lbl
+
+    return lbl
 
 
-# ---------------------------------------------------------
-# 3. CAMERA & MEDIAPIPE
-# ---------------------------------------------------------
-def open_camera(width=640, height=480):
-    for idx in (0, 1):
-        for backend in (cv2.CAP_DSHOW, None):
-            cap = cv2.VideoCapture(idx) if backend is None else cv2.VideoCapture(idx, backend)
-            if not cap.isOpened():
-                cap.release()
-                continue
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            for _ in range(20):
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    return cap
-                time.sleep(0.05)
+# =====================================================================
+# CAMERA
+# =====================================================================
+def _is_obs_placeholder(frame1, frame2=None):
+    """
+    Phát hiện màn hình chờ của OBS Virtual Camera:
+    1. Nền xanh đặc trưng của OBS (Hue 95-135) chiếm tỷ lệ lớn.
+    2. Nếu có 2 frame liên tiếp: ảnh tĩnh tuyệt đối (sai khác trung bình < 0.5) do không có nhiễu cảm biến.
+    """
+    if frame1 is None or frame1.size == 0:
+        return True
+
+    hsv = cv2.cvtColor(frame1, cv2.COLOR_BGR2HSV)
+    blue_mask = (hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 1] >= 60)
+    blue_ratio = float(np.mean(blue_mask))
+
+    if frame2 is not None and frame2.shape == frame1.shape:
+        diff = float(np.mean(cv2.absdiff(frame1, frame2)))
+        if diff < 0.5 and blue_ratio > 0.25:
+            return True
+
+    return blue_ratio > 0.35
+
+
+def _try_open_index(idx, width, height):
+    """Thử mở một cổng camera qua 3 chế độ: mặc định (CAP_ANY), CAP_DSHOW và CAP_MSMF."""
+    backends = [None, cv2.CAP_DSHOW, cv2.CAP_MSMF] if os.name == "nt" else [None]
+    for be in backends:
+        cap = cv2.VideoCapture(int(idx)) if be is None else cv2.VideoCapture(int(idx), be)
+        if not cap.isOpened():
             cap.release()
-    return None
+            continue
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+
+        frames = []
+        for _ in range(8):
+            ok, fr = cap.read()
+            if ok and fr is not None and fr.size > 0:
+                frames.append(fr)
+            time.sleep(0.03)
+
+        if frames:
+            return cap, frames
+        cap.release()
+    return None, []
 
 
-def create_hands():
+def open_camera(preferred_index=None, width=640, height=480):
+    """
+    Mở webcam thông minh:
+    - Nếu truyền preferred_index: mở trực tiếp cổng đó.
+    - Nếu preferred_index is None: quét cổng 0..4, tự động bỏ qua OBS Virtual Camera để chọn webcam thật.
+    """
+    if preferred_index is not None:
+        cap, _ = _try_open_index(preferred_index, width, height)
+        return cap
+
+    obs_fallback = None
+    for idx in range(5):
+        cap, frames = _try_open_index(idx, width, height)
+        if cap is None:
+            continue
+
+        f_first = frames[0]
+        f_last = frames[-1] if len(frames) >= 2 else None
+
+        if _is_obs_placeholder(f_first, f_last):
+            print(f"[Camera] Bỏ qua cổng #{idx} (Phát hiện OBS Virtual Camera đang tắt)")
+            if obs_fallback is None:
+                obs_fallback = cap
+            else:
+                cap.release()
+            continue
+
+        print(f"[Camera] Đã kết nối Webcam thật tại cổng #{idx}")
+        if obs_fallback is not None:
+            obs_fallback.release()
+        return cap
+
+    return obs_fallback
+
+
+def create_hands(static_mode=False, max_hands=2):
     return mp_hands.Hands(
-        static_image_mode=False,
-        max_num_hands=2,
+        static_image_mode=static_mode,
+        max_num_hands=max_hands,
         model_complexity=1,
-        min_detection_confidence=0.60,
-        min_tracking_confidence=0.60
+        min_detection_confidence=0.72,
+        min_tracking_confidence=0.72,
     )
 
+def load_labels_config():
+    candidates = [
+        "labels_config.json",
+        os.path.join("config", "labels_config.json"),
+        os.path.join("src", "config", "labels_config.json"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                print(f"[Cảnh báo] Lỗi đọc {path}: {e}")
+    return {"dynamic_labels": {}}
 
-# ---------------------------------------------------------
-# 4. DRAW TEXT TIẾNG VIỆT
-# ---------------------------------------------------------
-_FONT_CANDIDATES = [
-    "arial.ttf",
-    "C:/Windows/Fonts/arial.ttf",
-    "C:/Windows/Fonts/segoeui.ttf",
-    "C:/Windows/Fonts/tahoma.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/System/Library/Fonts/Supplemental/Arial.ttf"
-]
-_font_warned = False
 
+def draw_texts(frame, items):
+    """
+    Vẽ văn bản tiếng Việt có dấu lên khung hình OpenCV bằng Pillow.
+    items: list of (text, (x, y), (b, g, r), font_size)
+    """
+    img_pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(img_pil)
+    font_paths = [
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    base_font = next((p for p in font_paths if os.path.exists(p)), None)
 
-@lru_cache(maxsize=16)
-def get_font(size):
-    global _font_warned
-    for path in _FONT_CANDIDATES:
+    for text, pos, bgr, size in items:
         try:
-            return ImageFont.truetype(path, size)
-        except OSError:
-            continue
-    if not _font_warned:
-        _font_warned = True
-    return ImageFont.load_default()
+            font = ImageFont.truetype(base_font, size) if base_font else ImageFont.load_default()
+        except Exception:
+            font = ImageFont.load_default()
+        rgb_color = (bgr[2], bgr[1], bgr[0])
+        draw.text(pos, str(text), font=font, fill=rgb_color)
 
-
-def draw_texts(img, items):
-    if not items:
-        return img
-    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    pil = Image.fromarray(rgb)
-    draw = ImageDraw.Draw(pil)
-    for text, pos, color, size in items:
-        draw.text(pos, text, font=get_font(size), fill=color)
-    return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-
-
-# ---------------------------------------------------------
-# 5. HÌNH HỌC VÀ ĐẶC TRƯNG NGÓN TAY
-# ---------------------------------------------------------
-def _dist_2d(lm, a, b):
-    return float(math.hypot(lm[a].x - lm[b].x, lm[a].y - lm[b].y))
-
-
-def _hand_size(lm):
-    return max(_dist_2d(lm, 0, 9), 1e-6)
-
-
-def _is_extended(lm, tip, pip):
-    """Kiểm tra ngón có duỗi thẳng lên không: đầu ngón phải cao hơn khớp giữa."""
-    return lm[tip].y < lm[pip].y
-
-
-def _thumb_is_extended(lm, size):
-    """Kiểm tra ngón cái có duỗi mở ra ngoài không."""
-    return _dist_2d(lm, 4, 2) > (0.28 * size) and _dist_2d(lm, 4, 9) > (0.35 * size)
-
-
-def hv_debug(lm):
-    size = _hand_size(lm)
-    gap = _dist_2d(lm, 8, 12) / size
-    ext_t = _thumb_is_extended(lm, size)
-    ext_i = _is_extended(lm, 8, 6)
-    ext_m = _is_extended(lm, 12, 10)
-    ext_r = _is_extended(lm, 16, 14)
-    ext_p = _is_extended(lm, 20, 18)
-    return f"T:{int(ext_t)} I:{int(ext_i)} M:{int(ext_m)} R:{int(ext_r)} P:{int(ext_p)} | gap={gap:.2f}"
-
-
-def hv_features(lm):
-    size = _hand_size(lm)
-    return [_dist_2d(lm, 8, 12) / size]
-
-
-def fit_hv_classifier(h, v):
-    return True, 1.0
-
-
-def reload_hv_model():
-    pass
-
-
-# ---------------------------------------------------------
-# 6. BỘ PHÂN ĐỊNH HÌNH HỌC TỔNG THỂ (CHUẨN HÓA)
-# ---------------------------------------------------------
-def refine_static_label(landmarks, model_label):
-    lm = landmarks
-    label = str(model_label).strip().upper()
-    size = _hand_size(lm)
-
-    # 1. Trạng thái duỗi của các ngón
-    ext_idx   = lm[8].y < lm[6].y    # Ngón trỏ duỗi
-    ext_mid   = lm[12].y < lm[10].y  # Ngón giữa duỗi
-    ext_ring  = lm[16].y < lm[14].y  # Ngón áp út duỗi
-    ext_pinky = lm[20].y < lm[18].y  # Ngón út duỗi
-
-    # Ngón cái mở rộng
-    ext_thumb = (_dist_2d(lm, 4, 2) > 0.30 * size) and (_dist_2d(lm, 4, 9) > 0.45 * size)
-
-    # Khoảng cách giữa 2 đầu ngón trỏ (8) và ngón giữa (12)
-    gap_idx_mid = _dist_2d(lm, 8, 12) / size
-
-    # Độ cong/thẳng của ngón trỏ (khoảng cách từ đầu ngón 8 đến gốc khớp 5)
-    len_idx = _dist_2d(lm, 8, 5) / size
-
-    # Độ co của ngón giữa so với ngón trỏ (dành cho chữ H)
-    mid_is_bent = (lm[12].y - lm[8].y) > 0.04
-
-    # ================= 1. PHÂN ĐỊNH H vs V vs U vs R =================
-    if label in ("H", "V", "U", "R", "SO_2"):
-        # ƯU TIÊN 1: CHỮ R (Bắt chéo 2 ngón trỏ và giữa)
-        tip_dx = lm[12].x - lm[8].x
-        mcp_dx = lm[9].x - lm[5].x
-        is_crossed = (tip_dx * mcp_dx < 0) or (abs(tip_dx) < 0.025 and ext_idx and ext_mid)
-        if label == "R" or is_crossed:
-            if not ext_ring and not ext_pinky:
-                return "R"
-
-        # ƯU TIÊN 2: CHỮ H (Giơ 3 ngón, ngón cái mở, ngón giữa hơi co lại)
-        if ext_idx and not ext_ring and not ext_pinky:
-            if ext_thumb and mid_is_bent:
-                return "H"
-            if label == "H" and mid_is_bent:
-                return "H"
-
-        # ƯU TIÊN 3: PHÂN ĐỊNH CHUẨN XÁC U vs V (2 ngón duỗi)
-        if ext_idx and ext_mid and not ext_ring and not ext_pinky:
-            # Nếu 2 ngón khép sát (gap nhỏ hoặc mô hình gốc đoán U) -> Khóa chữ U
-            if gap_idx_mid < 0.25:
-                return "U"
-            # Nếu 2 ngón xòe rộng rõ rệt -> Khóa chữ V
-            else:
-                return "V"
-
-        # Nếu model gốc dự đoán U mà không phải H/R -> Giữ U
-        if label == "U":
-            return "U"
-        if label in ("V", "SO_2"):
-            return "V" if gap_idx_mid >= 0.25 else "U"
-
-        return label
-
-    # ================= 2. PHÂN ĐỊNH CHỮ D vs Đ (DD) =================
-    # ================= 2. PHÂN ĐỊNH TRIỆT ĐỂ CHỮ D vs Đ (DD) =================
-    if label in ("D", "DD", "SO_1", "1"):
-        # Tính góc gập của đốt ngón trỏ tại khớp 7 (giữa 6, 7 và 8)
-        v1 = (lm[6].x - lm[7].x, lm[6].y - lm[7].y)
-        v2 = (lm[8].x - lm[7].x, lm[8].y - lm[7].y)
-        dot = v1[0] * v2[0] + v1[1] * v2[1]
-        n1 = math.hypot(v1[0], v1[1])
-        n2 = math.hypot(v2[0], v2[1])
-        
-        idx_angle = 180.0
-        if n1 > 1e-6 and n2 > 1e-6:
-            cos_a = max(-1.0, min(1.0, dot / (n1 * n2)))
-            idx_angle = math.degrees(math.acos(cos_a))
-
-        # Độ vươn thẳng đứng của đốt trên ngón trỏ (khớp 6 lên đầu ngón 8)
-        vertical_reach = (lm[6].y - lm[8].y) / size
-
-        # CHỮ Đ (DD): Ngón trỏ cong lại thành móc
-        # - Góc bẻ ngón tại khớp 7 nhỏ hơn 140 độ
-        # - Hoặc đầu ngón 8 bị gập quặp xuống (vertical_reach thấp < 0.28 hoặc lm[8].y >= lm[7].y)
-        is_curved = (idx_angle < 140.0) or (vertical_reach < 0.28) or (lm[8].y >= lm[7].y - 0.01)
-
-        if is_curved:
-            return "DD"
-        else:
-            return "D"
-
-    # ================= 3. NHÓM T vs P =================
-    if label in ("T", "P"):
-        if ext_mid and ext_ring and ext_pinky and not ext_idx:
-            return "T"
-        if ext_idx and not ext_mid:
-            return "P"
-        return "P" if len_idx > 0.40 else "T"
-
-    # ================= 4. NHÓM Y vs I vs SỐ 6 =================
-    if label in ("Y", "I", "SO_6", "6"):
-        if ext_pinky and ext_thumb and not ext_idx and not ext_mid:
-            return "Y"
-        if ext_pinky and not ext_thumb and not ext_idx and not ext_mid:
-            return "I"
-
-    # ================= 5. NHÓM M vs N =================
-    if label in ("M", "N"):
-        ring_len = _dist_2d(lm, 13, 16) / size
-        ring_follows_mid = abs(lm[16].y - lm[12].y) / size
-        return "M" if (ring_len > 0.30 and ring_follows_mid < 0.20) else "N"
-
-    # ================= 6. NHÓM C vs O =================
-    if label in ("C", "O", "SO_0", "0"):
-        gap = min(_dist_2d(lm, 4, 8), _dist_2d(lm, 4, 12)) / size
-        return "C" if gap > 0.27 else "O"
-
-    return label
+    return cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
