@@ -11,11 +11,6 @@ import numpy as np
 
 
 def extract_and_normalize_landmarks(multi_hand_landmarks):
-    """
-    - Đưa cổ tay (landmark 0) về gốc tọa độ.
-    - Chia cho khoảng cách cổ tay -> khớp gốc ngón giữa (landmark 9) để khử scale.
-    - Trả về vector cố định 126 chiều (2 bàn tay x 21 điểm x 3 trục).
-    """
     vector_126 = np.zeros(126, dtype=np.float32)
     if not multi_hand_landmarks:
         return vector_126

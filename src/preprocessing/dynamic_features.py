@@ -116,7 +116,6 @@ def trim_segment(seq, speed_thr=0.010):
     seq = np.asarray(seq, dtype=np.float32)
     if len(seq) <= MIN_SEG_FRAMES:
         return seq
-
     wrist = seq[:, :2]
     idx_tip = seq[:, 16:18]
     pinky_tip = seq[:, 40:42]

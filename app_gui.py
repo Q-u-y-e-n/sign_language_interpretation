@@ -1,21 +1,16 @@
 """
 Ứng dụng Dịch Ngôn ngữ Ký hiệu Tiếng Việt & Chuyển thành Giọng nói (TTS).
-- Tích hợp đặc trưng 469 chiều (giữ trọn vẹn tọa độ 2 bàn tay) để phân biệt chính xác
-  XIN_CHAO, THOAI_MAI, VUI, BAY_GIO, TEN_LA, CAM_ON, LAI, XIN_LOI.
-- Nhận diện 5 dấu thanh (Sắc, Huyền, Hỏi, Ngã, Nặng) bằng chuyển động ĐẦU NGÓN ÚT (khớp 20),
-  chỉ áp dụng lên từ đang được đánh vần bằng chữ cái tĩnh (active_spelled_word == True),
-  không bao giờ bỏ dấu đè lên các từ động có sẵn.
 
-Các thay đổi so với bản cũ:
-  * Chọn tay -> sắp xếp tay theo vị trí (tay 1 = tay trái trong ảnh) -> RỒI MỚI làm mượt.
-  * Ngưỡng 2 tay w_dist: 0.09 -> 0.03 (TEN_LA hai tay chạm/gần nhau vẫn được tính là 2 tay).
-  * Phiên vẽ dấu được quyết định LÚC KẾT THÚC đoạn (seg_started_as_tone HOẶC đoạn có tư thế ngón út).
-  * Nhánh A (dấu thanh): bỏ điều kiện pinky_driven, dùng biên độ nét (stroke_len) thay vì độ dịch đầu-cuối.
-  * Bộ lọc nhiễu không loại cử chỉ 2 tay và phiên vẽ dấu.
-  * MotionSegmenter chạy tone_mode khi đang vẽ dấu (dừng chậm hơn, nhạy hơn).
-  * post_static_tone_guard: 15 -> 6 khung; chữ "I" cần giữ lâu hơn khi đang ở tư thế ngón út.
-  * Thêm log gỡ lỗi (đặt biến môi trường VSL_DEBUG=0 để tắt).
-Chạy: python app_gui.py
+Bản sửa lỗi dấu thanh:
+  * Vẽ dấu thanh KHÔNG còn đi qua MotionSegmenter. Dùng ToneStrokeRecorder riêng
+    (IDLE -> ARMED -> DRAWING) ghi trọn vẹn nét vẽ của đầu ngón út (khớp 20),
+    chỉ chốt khi ngón út dừng đủ lâu / mất tư thế / hết thời gian.
+  * Phải giữ yên ngón út một chút (ARMED) rồi mới vẽ => đổi hình tay sang chữ khác
+    không còn bị hiểu nhầm là dấu.
+  * Trong lúc ARMED/DRAWING: tầng tĩnh + segmenter bị tắt, trạng thái không bị ghi đè,
+    vẽ vệt đường đi của ngón út lên video.
+  * Từ động không bao giờ sinh dấu thanh.
+Chạy: python app_gui.py        (VSL_DEBUG=0 để tắt log)
 """
 import os
 import sys
@@ -91,11 +86,24 @@ ALL_VIET_VOWELS = set("AĂÂEÊIOÔƠUƯYÁẮẤÉẾÍÓỐỚÚỨÝÀẰẦ�
 DROP_HAND_SPACE_DELAY = 0.95
 REPEAT_NUM_COOLDOWN = 0.95
 
-TWO_HAND_MIN_DIST = 0.06        # khoảng cách cổ tay tối thiểu để tính là 2 tay (gốc: 0.09)
-TONE_GUARD_FRAMES = 8           # số khung chặn vẽ dấu sau khi nhập chữ cái (gốc: 15)
-PINKY_POSE_RUN_MIN = 3          # số khung liên tiếp ở tư thế ngón út để chuyển phiên sang 'vẽ dấu'
+TWO_HAND_MIN_DIST = 0.06
+TONE_GUARD_FRAMES = 8
 MAX_WORD_SEG_FRAMES = 60
-MAX_TONE_SEG_FRAMES = 90
+
+# ---------------- Tham số vẽ dấu thanh (đơn vị: "cỡ bàn tay" = dist(cổ tay, khớp 9)) ----------------
+ARM_HOLD_FRAMES = 6        # số khung giữ yên ngón út để vào trạng thái SẴN SÀNG
+ARM_STILL_SPEED = 0.05     # tốc độ đầu ngón út (cỡ tay / khung) coi là "đứng yên" khi chuẩn bị
+ARM_WAIT_SEC = 0.7         # sau khi sẵn sàng mà không vẽ trong thời gian này -> hết hạn (cho phép nhập chữ I/Y)
+DRAW_START_DISP = 0.20     # đầu ngón út dịch tối thiểu để bắt đầu nét vẽ
+STILL_SPEED = 0.035        # tốc độ dưới mức này = ngón út đang dừng
+END_STILL_SEC = 0.45       # dừng liên tục bấy nhiêu giây thì chốt nét vẽ
+MAX_TONE_SEC = 4.0         # nét vẽ dài nhất
+POSE_GAP_MAX = 6           # số khung được phép mất tư thế ngón út giữa chừng
+MAX_WRIST_DRIFT = 1.2      # cổ tay trôi quá mức này (cỡ tay) -> không phải vẽ bằng ngón út
+TONE_MIN_FRAMES = 10
+TONE_MIN_STROKE = 0.22     # độ dài nét tối thiểu (cỡ tay)
+TONE_PREROLL = 5           # số khung trước lúc bắt đầu vẽ đưa vào chuỗi đặc trưng
+RELEASE_FRAMES = 4         # số khung mất tư thế ngón út để coi là đã "thả"
 
 
 def equiv_set(label):
@@ -144,7 +152,6 @@ def _fallback_apply_mark(text, label):
     low = [c.lower() for c in chars]
     is_v = [c in _PLAIN_VOWELS for c in low]
 
-    # 'qu' và 'gi' + nguyên âm: u / i là phụ âm
     if len(low) >= 2 and low[0] == "q" and low[1] == "u":
         is_v[1] = False
     if len(low) >= 3 and low[0] == "g" and low[1] == "i" and is_v[2]:
@@ -153,7 +160,6 @@ def _fallback_apply_mark(text, label):
     idxs = [i for i, v in enumerate(is_v) if v]
     if not idxs:
         return s
-    # lấy cụm nguyên âm cuối cùng
     cluster = [idxs[-1]]
     for i in reversed(idxs[:-1]):
         if i == cluster[0] - 1:
@@ -210,7 +216,7 @@ def _last_word_has_vowel(text):
 
 
 def _is_pinky_pose(landmarks):
-    """Kiểm tra bàn tay chỉ duỗi NGÓN ÚT (khớp 20) và gập tối thiểu 2/3 ngón trỏ/giữa/áp út."""
+    """Bàn tay chỉ duỗi NGÓN ÚT (khớp 20) và gập tối thiểu 2/3 ngón trỏ/giữa/áp út."""
     try:
         wrist = landmarks[0]
         d_pinky_tip = math.hypot(landmarks[20].x - wrist.x, landmarks[20].y - wrist.y)
@@ -230,7 +236,7 @@ def _is_pinky_pose(landmarks):
 
 
 def _is_inverted_mn_pose(landmarks):
-    """Kiểm tra tư thế úp bàn tay chúc ngón xuống dưới (chữ M hoặc N)."""
+    """Tư thế úp bàn tay chúc ngón xuống dưới (chữ M hoặc N)."""
     try:
         down_cnt = 0
         for mcp_i, tip_i in ((5, 8), (9, 12), (13, 16)):
@@ -239,6 +245,169 @@ def _is_inverted_mn_pose(landmarks):
         return down_cnt >= 2
     except Exception:
         return False
+
+
+def _hand_scale(landmarks, aspect):
+    """Cỡ bàn tay = khoảng cách cổ tay -> khớp 9 (gốc ngón giữa)."""
+    s = math.hypot((landmarks[9].x - landmarks[0].x) * aspect, landmarks[9].y - landmarks[0].y)
+    return max(s, 0.03)
+
+
+def _geometric_mark(pts):
+    """
+    Dự phòng khi model không cho điểm dấu nào. pts: mảng Nx2 đã chia cho cỡ bàn tay
+    (y hướng xuống). QUY ƯỚC GIẢ ĐỊNH (chỉnh nếu bộ dữ liệu của bạn khác):
+      NẶNG  : nét ngắn chấm xuống     SẮC : nét thẳng đi lên
+      HUYỀN : nét thẳng đi xuống      HỎI : nét cong 1 lần đổi chiều dọc
+      NGÃ   : nét lượn >= 2 lần đổi chiều dọc
+    """
+    pts = np.asarray(pts, dtype=np.float64)
+    if len(pts) < 4:
+        return None, 0.0
+    diffs = np.diff(pts, axis=0)
+    L = float(np.sum(np.linalg.norm(diffs, axis=1)))
+    if L < 1e-6:
+        return None, 0.0
+    d = pts[-1] - pts[0]
+    straight = float(np.linalg.norm(d)) / L
+
+    if L < 0.7 and d[1] > 0.5 * L:
+        return "NANG", 0.5
+    if straight >= 0.65:
+        return ("SAC" if d[1] < 0 else "HUYEN"), 0.5
+
+    rev, last_sign = 0, 0
+    for dy in diffs[:, 1]:
+        if abs(dy) < 0.01:
+            continue
+        sg = 1 if dy > 0 else -1
+        if last_sign != 0 and sg != last_sign:
+            rev += 1
+        last_sign = sg
+    return ("NGA" if rev >= 2 else "HOI"), 0.4
+
+
+class ToneStrokeRecorder:
+    """
+    Máy trạng thái ghi nét vẽ dấu thanh bằng đầu ngón út.
+      IDLE    : đếm số khung giữ tư thế ngón út đứng yên.
+      ARMED   : sẵn sàng; chờ đầu ngón út bắt đầu dịch chuyển (cổ tay đứng yên).
+      DRAWING : ghi toàn bộ nét; chỉ chốt khi ngón út dừng đủ lâu / mất tư thế / hết giờ.
+    update() trả về None | ("expired",) | ("cancel", lý_do) | ("finish", dữ_liệu)
+    """
+    IDLE, ARMED, DRAWING = "IDLE", "ARMED", "DRAWING"
+
+    def __init__(self):
+        self.preroll = deque(maxlen=TONE_PREROLL)
+        self.reset()
+
+    def reset(self):
+        self.state = self.IDLE
+        self.hold = 0
+        self.anchor = None
+        self.wrist_anchor = None
+        self.armed_time = 0.0
+        self.draw_start = 0.0
+        self.path = []
+        self.scales = []
+        self.frames = []
+        self.raws = []
+        self.still_since = None
+        self.still_count = 0
+        self.gap = 0
+        self.last_tip = None
+        self.preroll.clear()
+
+    def update(self, now, tip, wrist, scale, pose_now, can_tone, frame42, raw_hands):
+        speed = 0.0 if self.last_tip is None else \
+            math.hypot(tip[0] - self.last_tip[0], tip[1] - self.last_tip[1]) / scale
+        self.last_tip = tip
+
+        # ---------------- IDLE ----------------
+        if self.state == self.IDLE:
+            self.preroll.append((frame42, raw_hands))
+            if can_tone and pose_now and speed <= ARM_STILL_SPEED:
+                self.hold += 1
+            else:
+                self.hold = 0
+            if self.hold >= ARM_HOLD_FRAMES:
+                self.state = self.ARMED
+                self.anchor = tip
+                self.wrist_anchor = wrist
+                self.armed_time = now
+                self.gap = 0
+            return None
+
+        # ---------------- ARMED ----------------
+        if self.state == self.ARMED:
+            self.preroll.append((frame42, raw_hands))
+            if not can_tone:
+                self.reset()
+                return ("cancel", "text")
+            self.gap = 0 if pose_now else self.gap + 1
+            if self.gap > POSE_GAP_MAX:
+                self.reset()
+                return ("cancel", "pose")
+
+            tip_disp = math.hypot(tip[0] - self.anchor[0], tip[1] - self.anchor[1]) / scale
+            w_disp = math.hypot(wrist[0] - self.wrist_anchor[0], wrist[1] - self.wrist_anchor[1]) / scale
+            if tip_disp >= DRAW_START_DISP:
+                if w_disp <= 0.6 * tip_disp:
+                    self.state = self.DRAWING
+                    self.draw_start = now
+                    self.frames = [f for f, _ in self.preroll]
+                    self.raws = [r for _, r in self.preroll]
+                    self.path = [self.anchor, tip]
+                    self.scales = [scale, scale]
+                    self.still_since, self.still_count, self.gap = None, 0, 0
+                    return None
+                self.reset()
+                return ("cancel", "wrist")
+            if now - self.armed_time > ARM_WAIT_SEC:
+                self.reset()
+                return ("expired",)
+            return None
+
+        # ---------------- DRAWING ----------------
+        self.frames.append(frame42)
+        self.raws.append(raw_hands)
+        self.path.append(tip)
+        self.scales.append(scale)
+        self.gap = 0 if pose_now else self.gap + 1
+
+        w_drift = math.hypot(wrist[0] - self.wrist_anchor[0], wrist[1] - self.wrist_anchor[1]) / scale
+        if w_drift > MAX_WRIST_DRIFT:
+            self.reset()
+            return ("cancel", "wrist")
+
+        if speed < STILL_SPEED:
+            if self.still_since is None:
+                self.still_since = now
+            self.still_count += 1
+        else:
+            self.still_since = None
+            self.still_count = 0
+
+        done = (
+            self.gap > POSE_GAP_MAX
+            or (self.still_since is not None and now - self.still_since >= END_STILL_SEC)
+            or (now - self.draw_start > MAX_TONE_SEC)
+        )
+        if not done:
+            return None
+
+        cut = max(self.still_count - 3, 0)          # bỏ phần đuôi đứng yên
+        frames = self.frames[:len(self.frames) - cut] if cut else list(self.frames)
+        raws = self.raws[:len(self.raws) - cut] if cut else list(self.raws)
+        path = self.path[:len(self.path) - cut] if cut else list(self.path)
+        scale_avg = float(np.mean(self.scales)) if self.scales else scale
+        data = {"frames": frames, "raws": raws, "path": path, "scale": scale_avg}
+        self.reset()
+        return ("finish", data)
+
+    @property
+    def drawing(self):
+        return self.state == self.DRAWING
 
 
 ctk.set_appearance_mode("Dark")
@@ -260,8 +429,6 @@ class SignLanguageApp(ctk.CTk):
         self.last_token_was_word = False
         self.awaiting_post_word_shift = False
         self.post_word_anchor = None
-        self.seg_started_as_tone = False
-        self.pinky_pose_run = 0
         self.result_msg = ("", 0.0)
 
         self.input_mode = "ALPHA"
@@ -285,6 +452,14 @@ class SignLanguageApp(ctk.CTk):
 
         self.hand_absent_start_time = None
         self.space_inserted_on_drop = False
+
+        # --- vẽ dấu thanh ---
+        self.tone_rec = ToneStrokeRecorder()
+        self.tone_need_release = False          # phải hạ tư thế ngón út trước khi vẽ lại
+        self.block_static_until_release = False  # chặn nhập chữ tĩnh (I/Y) ngay sau khi vẽ dấu
+        self.pinky_lost_run = 0
+        self.trail = []                          # vệt đường vẽ (toạ độ aspect) để hiển thị
+        self.trail_until = 0.0
 
         self.smoother_h1 = LandmarkSmoother(min_alpha=0.45, max_alpha=0.92, speed_scale=22.0)
         self.smoother_h2 = LandmarkSmoother(min_alpha=0.45, max_alpha=0.92, speed_scale=22.0)
@@ -549,16 +724,20 @@ class SignLanguageApp(ctk.CTk):
         self.show_landmarks = not self.show_landmarks
         if self.show_landmarks:
             self.btn_landmarks.configure(
-                text="🖐 Điểm bàn tay: [BẬT]",
-                fg_color="#1E88E5",
-                hover_color="#1565C0"
+                text="🖐 Điểm bàn tay: [BẬT]", fg_color="#1E88E5", hover_color="#1565C0"
             )
         else:
             self.btn_landmarks.configure(
-                text="🖐 Điểm bàn tay: [TẮT]",
-                fg_color="#455A64",
-                hover_color="#37474F"
+                text="🖐 Điểm bàn tay: [TẮT]", fg_color="#455A64", hover_color="#37474F"
             )
+
+    def _reset_tone_state(self):
+        self.tone_rec.reset()
+        self.tone_need_release = False
+        self.block_static_until_release = False
+        self.pinky_lost_run = 0
+        self.trail = []
+        self.trail_until = 0.0
 
     def action_backspace(self):
         self.current_text = self.txt_result.get("1.0", "end-1c")
@@ -575,12 +754,12 @@ class SignLanguageApp(ctk.CTk):
         self.last_token_was_word = False
         self.awaiting_post_word_shift = False
         self.post_word_anchor = None
-        self.seg_started_as_tone = False
         self.last_added_label = ""
         self.last_added_dynamic = ""
         self.spelling_lock = False
         self.rearticulated_dip = False
         self.space_inserted_on_drop = False
+        self._reset_tone_state()
         self.update_textbox()
 
     def toggle_mode(self):
@@ -596,7 +775,7 @@ class SignLanguageApp(ctk.CTk):
                 text_color="#4DD0E1"
             )
         self.segmenter.reset()
-        self.seg_started_as_tone = False
+        self._reset_tone_state()
         self.prob_buf.clear()
         self.vote_buf.clear()
         self.stable_counter = 0
@@ -614,7 +793,7 @@ class SignLanguageApp(ctk.CTk):
         self.update_video_frame()
 
     def select_consistent_hands(self, hands_list, prev_wrist, aspect):
-        """Chọn tay chính (theo vết cổ tay) và tay phụ. Nếu có 2 tay: tay chính = tay bên TRÁI ảnh."""
+        """Có 2 tay: tay chính = tay bên TRÁI ảnh (khớp thứ tự lúc huấn luyện)."""
         if not hands_list:
             return None, None, None
         if len(hands_list) == 1:
@@ -623,8 +802,6 @@ class SignLanguageApp(ctk.CTk):
             return chosen, None, wrist
 
         a, b = hands_list[0], hands_list[1]
-        # Luôn sắp theo vị trí ngang: tay 1 = trái ảnh, tay 2 = phải ảnh
-        # (khớp với thứ tự đặc trưng dùng khi huấn luyện, không phụ thuộc thứ tự MediaPipe trả về)
         if a.landmark[0].x > b.landmark[0].x:
             a, b = b, a
         wrist = (a.landmark[0].x * aspect, a.landmark[0].y)
@@ -680,6 +857,85 @@ class SignLanguageApp(ctk.CTk):
                 return str(refined_label)
             return ""
 
+    # ------------------------------------------------------------------
+    # ĐÁNH GIÁ NÉT VẼ DẤU THANH
+    # ------------------------------------------------------------------
+    def _evaluate_tone_stroke(self, data, has_dyn_engine):
+        """Trả về (label | None, conf, thông_báo_lỗi)."""
+        frames, raws, path, scale = data["frames"], data["raws"], data["path"], data["scale"]
+        pts = np.asarray(path, dtype=np.float64) / max(scale, 1e-6)
+        n = len(frames)
+        L = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1))) if len(pts) > 1 else 0.0
+
+        if DEBUG:
+            print(f"[TONE-REC] frames={n} path_len={L:.2f} (cỡ tay) scale={scale:.3f}")
+        if n < TONE_MIN_FRAMES or L < TONE_MIN_STROKE:
+            return None, 0.0, "Nét vẽ quá ngắn, hãy vẽ lại dấu..."
+
+        scores = {}
+        if has_dyn_engine:
+            try:
+                seq = finalize_segment(frames, seg_h2=None)
+                traj = analyze_trajectory(frames)
+                hand_meta = analyze_handshape_and_bimanual(raws)
+                if hand_meta is not None:
+                    hand_meta["bi"] = None
+                if seq is not None and traj is not None:
+                    scores, _ = predict_dynamic_scores(
+                        self.dyn_model, self.dyn_scaler, seq[:self.dyn_expected_dim], traj,
+                        had_two_hands=False,
+                        hand_count_map=self.hand_count_map,
+                        mark_labels=MARK_LABELS,
+                        hand_meta=hand_meta,
+                        prototypes=self.dyn_prototypes,
+                        user_prototypes=None,
+                        prior_weights=None,
+                    )
+            except Exception as ex:
+                print(f"[TONE-REC] Lỗi dự đoán model: {ex}")
+                scores = {}
+
+        mark_scores = {m: float(scores.get(m, 0.0)) for m in MARK_LABELS}
+        total = sum(mark_scores.values())
+        ranked = sorted(mark_scores.items(), key=lambda kv: kv[1], reverse=True)
+        top3 = " | ".join(f"{self.dyn_cfg.get(k, {}).get('name', k)}: {v*100:.0f}%" for k, v in ranked[:3])
+        self.lbl_top3.configure(text=f"Dấu ngón út: {top3}")
+
+        if total >= 0.03:
+            best, best_p = ranked[0]
+            second_p = ranked[1][1]
+            share = best_p / total
+            share2 = second_p / total
+            if DEBUG:
+                print("[TONE-REC] " + " ".join(f"{k}={v:.2f}" for k, v in ranked) +
+                      f" share={share:.2f} share2={share2:.2f}")
+            if best_p >= 0.10 and share >= 0.40 and (share - share2) >= 0.08:
+                return best, best_p, ""
+            return None, 0.0, "Nét vẽ ngón út chưa rõ, hãy vẽ lại dấu..."
+
+        geo, gconf = _geometric_mark(pts)
+        if DEBUG:
+            print(f"[TONE-REC] model không cho điểm dấu -> hình học: {geo}")
+        if geo is not None:
+            return geo, gconf, ""
+        return None, 0.0, "Nét vẽ ngón út chưa rõ, hãy vẽ lại dấu..."
+
+    def _apply_tone_result(self, label, conf, now):
+        self.current_text = self.txt_result.get("1.0", "end-1c")
+        self.current_text = apply_dynamic(label, self.current_text, self.dyn_cfg)
+        self.update_textbox()
+        name = self.dyn_cfg.get(label, {}).get("name", label)
+        last_word = (self.current_text.strip().split() or [''])[-1]
+        msg = f"Đã bỏ dấu: {name} ({conf*100:.0f}%) → {last_word}"
+        self.freeze_static_timer = 14
+        self.spelling_lock = True
+        self.post_static_tone_guard = TONE_GUARD_FRAMES
+        self.last_static_time = now
+        self.last_added_dynamic = label
+        self.last_dynamic_time = now
+        return msg
+
+    # ------------------------------------------------------------------
     def update_video_frame(self):
         if not self.is_running:
             return
@@ -698,10 +954,10 @@ class SignLanguageApp(ctk.CTk):
             multi_hands = list(results.multi_hand_landmarks or [])
             num_hands = len(multi_hands)
 
-            # 1) Chọn & sắp xếp tay TRƯỚC (tay 1 = trái ảnh khi có 2 tay)
+            # 1) Chọn & sắp xếp tay trước
             hand, hand2, self.tracked_wrist = self.select_consistent_hands(multi_hands, self.tracked_wrist, aspect)
 
-            # 2) Làm mượt SAU khi đã sắp xếp: mỗi bộ lọc luôn theo dõi đúng 1 bàn tay
+            # 2) Làm mượt sau khi sắp xếp
             if hand is not None:
                 self.smoother_h1.smooth(hand)
             else:
@@ -739,7 +995,7 @@ class SignLanguageApp(ctk.CTk):
 
             action_text = "Đang chờ ký hiệu..."
             progress_val = 0.0
-            tone_ready = False
+            tone_msg_now = False
 
             if hand is not None:
                 if self.hand_absent_start_time is not None or self.hand_enter_time == 0.0:
@@ -763,9 +1019,6 @@ class SignLanguageApp(ctk.CTk):
                 frame42 = landmarks_to_frame(hand, aspect)
                 frame42_h2 = landmarks_to_frame(hand2 if real_two_hands_now else None, aspect)
 
-                # =========================================================
-                # TẦNG 1: NHẬN DIỆN DẤU THANH (NGÓN ÚT) & TỪ ĐỘNG (469 CHIỀU)
-                # =========================================================
                 has_dyn_engine = (self.dyn_model is not None) or bool(self.dyn_prototypes)
                 live_text = self.txt_result.get("1.0", "end-1c")
 
@@ -777,88 +1030,147 @@ class SignLanguageApp(ctk.CTk):
                 )
                 pinky_pose_now = _is_pinky_pose(hand.landmark) and (not real_two_hands_now)
                 inverted_mn_now = _is_inverted_mn_pose(hand.landmark) and (not real_two_hands_now)
-                self.pinky_pose_run = (self.pinky_pose_run + 1) if pinky_pose_now else 0
 
-                if inverted_mn_now and self.segmenter.recording:
-                    self.segmenter.reset()
-                    self.seg_started_as_tone = False
-                    self.hand_counts_in_seg.clear()
-                    self.seg_raw_hands.clear()
+                # --- theo dõi "thả" tư thế ngón út ---
+                if pinky_pose_now:
+                    self.pinky_lost_run = 0
+                else:
+                    self.pinky_lost_run += 1
+                    if self.pinky_lost_run >= RELEASE_FRAMES:
+                        self.tone_need_release = False
+                        self.block_static_until_release = False
 
-                if can_tone_now and pinky_pose_now:
-                    self.spelling_lock = False
-
-                was_recording = self.segmenter.recording
-                hand_settled_in_frame = (now - self.hand_enter_time) >= 0.12
-
-                can_start = (
+                # =========================================================
+                # TẦNG 0: GHI NÉT VẼ DẤU THANH (ĐỘC LẬP VỚI MotionSegmenter)
+                # =========================================================
+                tone_possible = (
                     self.input_mode == "ALPHA"
-                    and has_dyn_engine
-                    and hand_settled_in_frame
-                    and self.freeze_static_timer == 0
+                    and not real_two_hands_now
                     and not inverted_mn_now
                 )
-                finished, finished_h2 = self.segmenter.update(
-                    frame42,
-                    frame42_h2=frame42_h2,
-                    allow_start=can_start,
-                    allow_pinky_start=(can_tone_now and pinky_pose_now),
-                )
-                recording = self.segmenter.recording
-                speed = self.segmenter.speed
+                can_tone_eff = can_tone_now and (not self.tone_need_release) and tone_possible
 
-                if not was_recording and recording:
-                    self.seg_started_as_tone = bool(can_tone_now and pinky_pose_now and not real_two_hands_now)
-                elif recording and not self.seg_started_as_tone:
-                    # tay chuyển động trước rồi mới vào tư thế ngón út -> vẫn là vẽ dấu
-                    if can_tone_now and self.pinky_pose_run >= PINKY_POSE_RUN_MIN and not real_two_hands_now:
-                        self.seg_started_as_tone = True
+                if tone_possible:
+                    lm = hand.landmark
+                    tip = (float(lm[20].x * aspect), float(lm[20].y))
+                    scale = _hand_scale(lm, aspect)
+                    tone_event = self.tone_rec.update(
+                        now, tip, (wrist_x, wrist_y), scale,
+                        pinky_pose_now, can_tone_eff, frame42, multi_hands
+                    )
+                else:
+                    if self.tone_rec.state != ToneStrokeRecorder.IDLE or self.tone_rec.hold:
+                        self.tone_rec.reset()
+                    tone_event = None
 
-                # Chế độ vẽ dấu: segmenter dùng ngưỡng dừng thấp hơn và chờ lâu hơn
-                self.segmenter.tone_mode = bool(recording and self.seg_started_as_tone)
+                if tone_event is not None:
+                    ev = tone_event[0]
+                    if ev == "expired":
+                        # Không vẽ gì: coi như người dùng muốn giữ ký hiệu tĩnh (I/Y). Không chặn nhập tĩnh.
+                        self.tone_need_release = True
+                    elif ev == "cancel":
+                        self.tone_need_release = True
+                        self.block_static_until_release = True
+                        if DEBUG:
+                            print(f"[TONE-REC] hủy nét vẽ: {tone_event[1]}")
+                    elif ev == "finish":
+                        data = tone_event[1]
+                        self.trail = list(data["path"])
+                        self.trail_until = now + 1.0
+                        label, conf, err = self._evaluate_tone_stroke(data, has_dyn_engine)
+                        self.tone_need_release = True
+                        self.block_static_until_release = True
+                        if label is not None:
+                            action_text = self._apply_tone_result(label, conf, now)
+                            self.result_msg = (action_text, now + 1.6)
+                        else:
+                            action_text = err
+                            self.result_msg = (action_text, now + 1.4)
+                        tone_msg_now = True
+                        self.segmenter.reset()
+                        self.hand_counts_in_seg.clear()
+                        self.seg_raw_hands.clear()
+                        self.prob_buf.clear()
+                        self.vote_buf.clear()
+                        self.stable_counter, self.stable_label = 0, ""
 
-                if self.input_mode == "NUM":
-                    if self.last_added_label and speed > 0.032:
-                        self.rearticulated_dip = True
+                tone_state = self.tone_rec.state
+                tone_hold_pending = bool(can_tone_eff and pinky_pose_now and tone_state == ToneStrokeRecorder.IDLE)
+                tone_busy = (tone_state != ToneStrokeRecorder.IDLE) or tone_hold_pending
+
+                if tone_state == ToneStrokeRecorder.DRAWING:
+                    self.trail = list(self.tone_rec.path)
+                    self.trail_until = now + 0.3
+
+                # =========================================================
+                # TẦNG 1: TỪ ĐỘNG (469 CHIỀU) — không bao giờ sinh dấu thanh
+                # =========================================================
+                if inverted_mn_now and self.segmenter.recording:
                     self.segmenter.reset()
-                    self.seg_started_as_tone = False
-                    recording = False
-                    finished, finished_h2 = None, None
                     self.hand_counts_in_seg.clear()
                     self.seg_raw_hands.clear()
-                else:
-                    self.rearticulated_dip = False
 
-                if recording:
-                    self.hand_counts_in_seg.append(2 if real_two_hands_now else 1)
-                    self.seg_raw_hands.append(multi_hands)
-                    if self.seg_started_as_tone:
-                        action_text = f"Đang vẽ dấu bằng ngón út ({len(self.segmenter.seg)}f)..."
+                if tone_state != ToneStrokeRecorder.IDLE:
+                    # đang vẽ dấu: tắt hẳn segmenter
+                    if self.segmenter.recording:
+                        self.segmenter.reset()
+                    self.hand_counts_in_seg.clear()
+                    self.seg_raw_hands.clear()
+                    finished, finished_h2 = None, None
+                    recording = False
+                    speed = self.segmenter.speed
+                else:
+                    hand_settled_in_frame = (now - self.hand_enter_time) >= 0.12
+                    can_start = (
+                        self.input_mode == "ALPHA"
+                        and has_dyn_engine
+                        and hand_settled_in_frame
+                        and self.freeze_static_timer == 0
+                        and not inverted_mn_now
+                        and not tone_hold_pending
+                        and not tone_msg_now
+                    )
+                    finished, finished_h2 = self.segmenter.update(
+                        frame42,
+                        frame42_h2=frame42_h2,
+                        allow_start=can_start,
+                        allow_pinky_start=False,
+                    )
+                    recording = self.segmenter.recording
+                    speed = self.segmenter.speed
+
+                    if self.input_mode == "NUM":
+                        if self.last_added_label and speed > 0.032:
+                            self.rearticulated_dip = True
+                        self.segmenter.reset()
+                        recording = False
+                        finished, finished_h2 = None, None
+                        self.hand_counts_in_seg.clear()
+                        self.seg_raw_hands.clear()
                     else:
+                        self.rearticulated_dip = False
+
+                    if recording:
+                        self.hand_counts_in_seg.append(2 if real_two_hands_now else 1)
+                        self.seg_raw_hands.append(multi_hands)
                         mode_tag = "2 tay" if real_two_hands_now else "1 tay"
                         action_text = f"Đang nhận diện động [{mode_tag}] ({len(self.segmenter.seg)}f)..."
-                else:
-                    if finished is None:
-                        self.seg_started_as_tone = False
+                    elif finished is None:
                         self.hand_counts_in_seg.clear()
                         self.seg_raw_hands.clear()
 
-                max_len = MAX_TONE_SEG_FRAMES if self.seg_started_as_tone else MAX_WORD_SEG_FRAMES
-                if finished is None and recording and len(self.segmenter.seg) > max_len:
-                    finished = list(self.segmenter.seg)
-                    finished_h2 = list(self.segmenter.seg_h2)
-                    self.segmenter.reset()
-                    recording = False
+                    if finished is None and recording and len(self.segmenter.seg) > MAX_WORD_SEG_FRAMES:
+                        finished = list(self.segmenter.seg)
+                        finished_h2 = list(self.segmenter.seg_h2)
+                        self.segmenter.reset()
+                        recording = False
 
-                if recording or speed > 0.026:
-                    self.stable_counter, self.stable_label = 0, ""
-                    self.prob_buf.clear()
-                    self.vote_buf.clear()
+                    if recording or speed > 0.026:
+                        self.stable_counter, self.stable_label = 0, ""
+                        self.prob_buf.clear()
+                        self.vote_buf.clear()
 
                 if finished is not None and self.input_mode == "ALPHA":
-                    started_as_tone = self.seg_started_as_tone
-                    self.seg_started_as_tone = False
-
                     self.stable_counter, self.stable_label = 0, ""
                     self.prob_buf.clear()
                     self.vote_buf.clear()
@@ -871,7 +1183,6 @@ class SignLanguageApp(ctk.CTk):
                     self.hand_counts_in_seg.clear()
                     self.seg_raw_hands.clear()
 
-                    # Phân tích chuyển động của cả 2 tay (XIN_CHAO / THOAI_MAI / TEN_LA...)
                     bi = analyze_bimanual_motion(finished, finished_h2) if had_two_hands else None
                     if hand_meta is not None:
                         hand_meta["bi"] = bi
@@ -880,50 +1191,22 @@ class SignLanguageApp(ctk.CTk):
                     seq = finalize_segment(finished, seg_h2=finished_h2 if had_two_hands else None)
                     traj = analyze_trajectory(finished)
 
-                    # Phiên vẽ dấu: quyết định LÚC KẾT THÚC, không chỉ dựa vào khung đầu tiên
-                    pinky_seg = bool(hand_meta and hand_meta.get("is_pinky_pointing", False))
-                    tone_text_ok = (
-                        self.active_spelled_word
-                        and (not self.last_token_was_word)
-                        and _last_word_has_vowel(self.txt_result.get("1.0", "end-1c"))
-                    )
-                    tone_like = bool(
-                        traj is not None and hand_meta is not None
-                        and traj["p_disp"] >= 0.08
-                        and traj["p_disp"] >= 2.5 * traj["w_disp"] + 0.04
-                        and traj["w_disp"] < 0.06
-                        and hand_meta.get("pinky_ratio", 0.0) >= 0.25
-                    )
-                    is_tone_session = bool(
-                        (started_as_tone or tone_like)
-                        and tone_text_ok
-                        and (not had_two_hands)
-                    )
-
                     is_mn_segment = (hand_meta is not None and hand_meta.get("is_inverted_mn_seg", False)) or inverted_mn_now
 
                     is_noise_or_drop = False
                     if traj is not None:
                         is_pinky_pt = hand_meta.get("is_pinky_pointing", False) if hand_meta else False
                         tiny_motion = (traj["w_disp"] < 0.022) and (traj["p_disp"] < 0.024) and (traj["i_disp"] < 0.024)
-                        is_nang_dot = is_pinky_pt and (traj["p_dy"] >= 0.014) and (abs(traj["p_dx"]) < 0.065)
                         is_hand_dropping = (traj["w_dy"] > 0.16) and (traj["end_y"] > 0.88) and not is_pinky_pt
-
-                        # Chỉ miễn lọc nhiễu cho phiên vẽ dấu, hoặc 2 tay đang chạm/gần nhau (TEN_LA)
                         hands_touching = bool(had_two_hands and hand_meta and hand_meta.get("min_idx_dist", 1.0) < 0.14)
-                        if (tiny_motion and not is_nang_dot and not hands_touching and not is_tone_session) or is_hand_dropping:
+                        if (tiny_motion and not hands_touching) or is_hand_dropping:
                             is_noise_or_drop = True
 
                     if DEBUG and traj is not None:
                         print(
-                            f"[SEG] len={seg_len} two={had_two_hands} tone={is_tone_session} "
-                            f"started_tone={started_as_tone} can_tone={can_tone_now} pinky_seg={pinky_seg} "
-                            f"pr={(hand_meta['pinky_ratio'] if hand_meta else -1):.2f} "
-                            f"ext={(hand_meta['avg_ext_fingers'] if hand_meta else -1):.1f} "
-                            f"tone_like={tone_like} "
-                            f"p_disp={traj['p_disp']:.3f} w_disp={traj['w_disp']:.3f} "
+                            f"[SEG-WORD] len={seg_len} two={had_two_hands} "
+                            f"w_disp={traj['w_disp']:.3f} i_disp={traj['i_disp']:.3f} "
                             f"span=({traj['span_x']:.3f},{traj['span_y']:.3f}) "
-                            f"flips=({traj['flips_x']},{traj['flips_y']}) "
                             f"mn={is_mn_segment} drop/noise={is_noise_or_drop}"
                         )
                         if bi is not None:
@@ -943,46 +1226,16 @@ class SignLanguageApp(ctk.CTk):
                             prior_weights=None,
                         )
 
-                        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-                        label, conf = ranked[0]
-                        label2, conf2 = ranked[1] if len(ranked) > 1 else ("", 0.0)
-                        kind = dynamic_kind(label, self.dyn_cfg)
-                        margin = conf - conf2
-                        is_valid = False
+                        # Từ động: bỏ hẳn các nhãn dấu thanh
+                        word_scores = {k: v for k, v in scores.items() if k not in MARK_LABELS}
+                        ranked = sorted(word_scores.items(), key=lambda kv: kv[1], reverse=True)
+                        if ranked:
+                            label, conf = ranked[0]
+                            label2, conf2 = ranked[1] if len(ranked) > 1 else ("", 0.0)
+                            kind = dynamic_kind(label, self.dyn_cfg)
+                            margin = conf - conf2
+                            is_valid = False
 
-                        # ---------------------------------------------------------
-                        # NHÁNH A: PHIÊN VẼ DẤU THANH BẰNG NGÓN ÚT
-                        # ---------------------------------------------------------
-                        if is_tone_session and traj is not None:
-                            mark_scores = {m: scores.get(m, 0.0) for m in MARK_LABELS}
-                            sorted_marks = sorted(mark_scores.items(), key=lambda kv: kv[1], reverse=True)
-                            top3_m = " | ".join(f"{self.dyn_cfg.get(k, {}).get('name', k)}: {v*100:.0f}%" for k, v in sorted_marks[:3])
-                            self.lbl_top3.configure(text=f"Dấu ngón út: {top3_m}")
-
-                            best_mark, best_mark_p = sorted_marks[0]
-                            mark_total = sum(mark_scores.values())
-                            mark_share = best_mark_p / max(mark_total, 1e-6)
-
-                            # Dùng biên độ nét vẽ (không dùng độ dịch đầu-cuối, vì Hỏi/Ngã có đầu ≈ cuối)
-                            stroke_len = max(traj["p_disp"], traj["span_x"], traj["span_y"])
-                            if DEBUG:
-                                print("[TONE] " + " ".join(f"{k}={v:.2f}" for k, v in sorted_marks)
-                                      + f" stroke={stroke_len:.3f} p_dx={traj['p_dx']:.3f} p_dy={traj['p_dy']:.3f}"
-                                      + f" hook={traj['hook_up']:.3f} drop={traj['drop_down']:.3f}"
-                                      + f" span=({traj['span_x']:.3f},{traj['span_y']:.3f})"
-                                      + f" w_disp={traj['w_disp']:.3f} share={mark_share:.2f}")
-                            has_stroke = (seg_len >= 5 and stroke_len >= 0.024)
-                            if has_stroke and traj["w_disp"] < 0.20 and (best_mark_p >= 0.12 or mark_share >= 0.38):
-                                label, conf = best_mark, best_mark_p
-                                kind = "mark"
-                                is_valid = True
-                            else:
-                                action_text = "Nét vẽ ngón út chưa rõ, hãy vẽ lại dấu..."; self.result_msg = (action_text, now + 1.2)
-
-                        # ---------------------------------------------------------
-                        # NHÁNH B: TỪ VỰNG ĐỘNG (1 TAY / 2 TAY)
-                        # ---------------------------------------------------------
-                        else:
                             top3_str = " | ".join(
                                 f"{self.dyn_cfg.get(k, {}).get('name', k)}: {v*100:.0f}%"
                                 for k, v in ranked[:3] if v > 0.01
@@ -991,7 +1244,7 @@ class SignLanguageApp(ctk.CTk):
                                 self.lbl_top3.configure(text=f"Động [{'2 tay' if had_two_hands else '1 tay'}]: {top3_str}")
 
                             if label == "REST" and traj is not None and (traj["w_disp"] >= 0.035 or traj["i_disp"] >= 0.042):
-                                if conf2 >= 0.25 and label2 != "REST" and label2 not in MARK_LABELS:
+                                if conf2 >= 0.25 and label2 != "REST":
                                     label, conf = label2, conf2
                                     kind = dynamic_kind(label, self.dyn_cfg)
                                     margin = conf - conf2
@@ -1029,21 +1282,12 @@ class SignLanguageApp(ctk.CTk):
                                         if motion_ok and conf >= 0.32 and margin >= 0.03:
                                             is_valid = True
 
-                        if is_valid:
-                            self.current_text = self.txt_result.get("1.0", "end-1c")
-                            self.current_text = apply_dynamic(label, self.current_text, self.dyn_cfg)
-                            self.update_textbox()
+                            if is_valid:
+                                self.current_text = self.txt_result.get("1.0", "end-1c")
+                                self.current_text = apply_dynamic(label, self.current_text, self.dyn_cfg)
+                                self.update_textbox()
 
-                            name = self.dyn_cfg.get(label, {}).get("name", label)
-                            if kind == "mark":
-                                action_text = (f"Đã bỏ dấu: {name} ({conf*100:.0f}%) → "
-                                               f"{(self.current_text.strip().split() or [''])[-1]}")
-                                self.result_msg = (action_text, now + 1.6)
-                                self.freeze_static_timer = 14
-                                self.spelling_lock = True
-                                self.post_static_tone_guard = TONE_GUARD_FRAMES
-                                self.last_static_time = now
-                            else:
+                                name = self.dyn_cfg.get(label, {}).get("name", label)
                                 hand_tag = "2 tay" if had_two_hands else "1 tay"
                                 action_text = f"Đã dịch [{hand_tag}]: {name} ({conf*100:.0f}%)"
                                 self.freeze_static_timer = 26
@@ -1052,22 +1296,21 @@ class SignLanguageApp(ctk.CTk):
                                 self.last_token_was_word = True
                                 self.awaiting_post_word_shift = True
                                 self.post_word_anchor = (wrist_x, wrist_y)
-
-                            self.last_added_dynamic = label
-                            self.last_dynamic_time = now
-                        elif not is_tone_session and label != "REST":
-                            name = self.dyn_cfg.get(label, {}).get("name", label)
-                            action_text = f"Chưa chốt: {name} ({conf*100:.0f}%)"
+                                self.last_added_dynamic = label
+                                self.last_dynamic_time = now
+                            elif label != "REST" and conf >= 0.25:
+                                name = self.dyn_cfg.get(label, {}).get("name", label)
+                                action_text = f"Chưa chốt: {name} ({conf*100:.0f}%)"
 
                 # =========================================================
-                # TẦNG 2: NHẬN DIỆN KÝ HIỆU TĨNH (4 FRAME)
+                # TẦNG 2: KÝ HIỆU TĨNH (4 FRAME)
                 # =========================================================
-                tone_ready = bool(can_tone_now and pinky_pose_now and not recording
-                                  and finished is None and self.input_mode == "ALPHA")
                 recent_span = self._recent_wrist_span()
                 is_strictly_static = (
                     not recording
                     and finished is None
+                    and not tone_busy
+                    and not self.block_static_until_release
                     and self.freeze_static_timer == 0
                     and not self.awaiting_post_word_shift
                     and (self.two_hand_cooldown == 0 or self.input_mode == "NUM")
@@ -1124,10 +1367,6 @@ class SignLanguageApp(ctk.CTk):
                     stat_label = majority_char if is_recognized else ""
 
                     target_stable = 5 if self.last_token_was_word else 4
-                    # Chữ "I" cũng là tư thế ngón út: khi đang có thể vẽ dấu thì phải giữ lâu hơn mới nhập,
-                    # để không tự nhập "I" khi người dùng chuẩn bị vẽ dấu.
-                    if self.input_mode == "ALPHA" and stat_label == "I" and can_tone_now:
-                        target_stable = 9
 
                     if is_recognized and stat_label:
                         shown = "Đ" if stat_label in ('DD', 'Đ') else stat_label
@@ -1173,14 +1412,32 @@ class SignLanguageApp(ctk.CTk):
                     if recording or speed >= 0.025:
                         self.prob_buf.clear()
                         self.vote_buf.clear()
-                        if not recording:
+                        if not recording and not tone_busy:
                             action_text = "Đang di chuyển tay..."
+                    elif tone_busy:
+                        self.prob_buf.clear()
+                        self.vote_buf.clear()
                     elif self.awaiting_post_word_shift:
                         action_text = "Dịch chuyển tay hoặc hạ tay để nhập tiếp..."
                     elif wrist_y >= 0.85:
                         action_text = "Hãy nâng tay cao hơn một chút..."
                     elif self.freeze_static_timer > 0:
                         action_text = "Đang ổn định sau cử chỉ..."
+
+                # =========================================================
+                # TRẠNG THÁI VẼ DẤU — ƯU TIÊN CAO NHẤT, không bị tầng khác ghi đè
+                # =========================================================
+                if tone_state == ToneStrokeRecorder.DRAWING:
+                    action_text = f"Đang vẽ dấu bằng ngón út ({len(self.tone_rec.path)} điểm) — dừng ngón út để chốt"
+                    self.lbl_top3.configure(text="Đang ghi nét vẽ...")
+                    progress_val = 0.0
+                elif tone_state == ToneStrokeRecorder.ARMED:
+                    action_text = "Sẵn sàng vẽ dấu: hãy vẽ dấu bằng ngón út..."
+                    left = max(0.0, 1.0 - (now - self.tone_rec.armed_time) / ARM_WAIT_SEC)
+                    progress_val = left
+                elif tone_hold_pending and not tone_msg_now:
+                    action_text = "Giữ yên ngón út để vẽ dấu..."
+                    progress_val = min(self.tone_rec.hold / ARM_HOLD_FRAMES, 1.0)
 
             else:
                 self.stable_counter = 0
@@ -1192,8 +1449,6 @@ class SignLanguageApp(ctk.CTk):
                 self.awaiting_post_word_shift = False
                 self.post_word_anchor = None
                 self.post_static_tone_guard = 0
-                self.seg_started_as_tone = False
-                self.pinky_pose_run = 0
                 self.hand_enter_time = 0.0
                 self.tracked_wrist = None
                 self.recent_wrist_norm.clear()
@@ -1202,6 +1457,7 @@ class SignLanguageApp(ctk.CTk):
                 self.segmenter.reset()
                 self.hand_counts_in_seg.clear()
                 self.seg_raw_hands.clear()
+                self._reset_tone_state()
 
                 if self.hand_absent_start_time is None:
                     self.hand_absent_start_time = now
@@ -1223,13 +1479,22 @@ class SignLanguageApp(ctk.CTk):
                 else:
                     action_text = f"Hạ tay nghỉ... ({absent_duration:.1f}s)"
 
-            if (not self.segmenter.recording) and self.result_msg[0] and now < self.result_msg[1]:
-                if not action_text.startswith("Đã"):
+            # Thông báo kết quả vẽ dấu tồn tại ngắn, chỉ khi không đang vẽ/chuẩn bị vẽ
+            if (self.tone_rec.state == ToneStrokeRecorder.IDLE and self.result_msg[0]
+                    and now < self.result_msg[1] and not self.segmenter.recording):
+                if not action_text.startswith(("Đã", "Giữ yên", "Sẵn sàng")):
                     action_text = self.result_msg[0]
-            if tone_ready and not action_text.startswith(("Đã", "Nét", "Chưa")):
-                action_text = "Sẵn sàng vẽ dấu: hãy vẽ dấu bằng ngón út..."
+
             self.lbl_action.configure(text=action_text)
             self.progress_bar.set(progress_val)
+
+            # Vẽ vệt đường đi của ngón út lên video
+            if len(self.trail) >= 2 and now < self.trail_until:
+                pts_px = np.array(
+                    [[int(px / aspect * w), int(py * h)] for px, py in self.trail], dtype=np.int32
+                ).reshape((-1, 1, 2))
+                cv2.polylines(frame, [pts_px], False, (0, 229, 255), 3, cv2.LINE_AA)
+                cv2.circle(frame, tuple(pts_px[-1][0]), 6, (0, 200, 0), -1, cv2.LINE_AA)
 
             img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             img = cv2.resize(img, (710, 532))
