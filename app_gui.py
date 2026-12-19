@@ -91,17 +91,17 @@ TONE_GUARD_FRAMES = 8
 MAX_WORD_SEG_FRAMES = 60
 
 # ---------------- Tham số vẽ dấu thanh (đơn vị: "cỡ bàn tay" = dist(cổ tay, khớp 9)) ----------------
-ARM_HOLD_FRAMES = 2        # giữ ngón út 2 khung (~0.06s) là vào trạng thái SẴN SÀNG ngay
-ARM_STILL_SPEED = 0.08     # tốc độ đầu ngón út (cỡ tay / khung) coi là "đứng yên" khi chuẩn bị
-ARM_WAIT_SEC = 0.55        # giữ yên ngón út > 0.55s không vẽ -> nhập chữ I tĩnh bình thường
-DRAW_START_DISP = 0.06     # đầu ngón út chỉ cần nhích nhẹ là bắt đầu vẽ quỹ đạo ngay
+ARM_HOLD_FRAMES = 3        # giữ ngón út ~0.1s là hiện chấm vàng SẴN SÀNG (không bị trượt sang từ động)
+ARM_STILL_SPEED = 0.07     # cho phép tay hơi rung nhẹ lúc giữ ngón út chuẩn bị vẽ
+ARM_WAIT_SEC = 1.1         # sau khi hiện chấm vàng có 1.1s để bắt đầu vẽ; đứng yên lâu hơn -> nhập chữ I
+DRAW_START_DISP = 0.09     # từ chấm vàng chỉ cần di chuyển nhẹ là vào DRAWING ngay
 STILL_SPEED = 0.028        # cân bằng: chống rung tay kéo dài 4s khi chấm dấu Nặng, vẫn giữ mượt nét Hỏi/Ngã
 END_STILL_SEC = 0.42       # dừng 0.42s thì chốt nét vẽ
 MAX_TONE_SEC = 4.0         # nét vẽ dài nhất
 POSE_GAP_MAX = 14          # số khung được phép mất tư thế ngón út giữa chừng khi vẽ nhanh
 MAX_WRIST_DRIFT = 6.0      # cho phép di chuyển cả bàn tay tự nhiên khi vẽ dấu
-TONE_MIN_FRAMES = 6
-TONE_MIN_STROKE = 0.12     # độ dài nét tối thiểu (cỡ tay, phù hợp cho nét chấm dấu Nặng)
+TONE_MIN_FRAMES = 8
+TONE_MIN_STROKE = 0.22     # độ dài nét tối thiểu (cỡ tay, loại bỏ rung tay khi gõ chữ tĩnh)
 TONE_PREROLL = 6           # số khung trước lúc bắt đầu vẽ đưa vào chuỗi đặc trưng
 RELEASE_FRAMES = 4         # số khung mất tư thế ngón út để coi là đã "thả"
 
@@ -216,7 +216,34 @@ def _last_word_has_vowel(text):
 
 
 def _is_pinky_pose(landmarks):
-    """Bàn tay chỉ duỗi NGÓN ÚT (khớp 20) và gập tối thiểu 2/3 ngón trỏ/giữa/áp út."""
+    """Bàn tay duỗi NGÓN ÚT (khớp 20), gập ngón trỏ + giữa (áp út nới nhẹ theo giải phẫu) và không xòe ngón cái."""
+    try:
+        wrist = landmarks[0]
+        d_pinky_tip = math.hypot(landmarks[20].x - wrist.x, landmarks[20].y - wrist.y)
+        d_pinky_pip = math.hypot(landmarks[18].x - wrist.x, landmarks[18].y - wrist.y)
+        if d_pinky_tip <= d_pinky_pip * 1.08:
+            return False
+
+        # Ngón trỏ (8) và ngón giữa (12) phải gập rõ; ngón áp út (16) nới nhẹ vì dễ bị kéo theo ngón út
+        for tip, pip, lim in ((8, 6, 1.22), (12, 10, 1.22), (16, 14, 1.34)):
+            d_tip = math.hypot(landmarks[tip].x - wrist.x, landmarks[tip].y - wrist.y)
+            d_pip = math.hypot(landmarks[pip].x - wrist.x, landmarks[pip].y - wrist.y)
+            if d_tip > d_pip * lim:
+                return False
+
+        # Loại trừ tư thế chữ Y (ngón cái xòe rộng sang ngang)
+        palm_len = max(math.hypot(landmarks[9].x - wrist.x, landmarks[9].y - wrist.y), 1e-4)
+        thumb_spread = math.hypot(landmarks[4].x - landmarks[5].x, landmarks[4].y - landmarks[5].y) / palm_len
+        if thumb_spread > 0.75:
+            return False
+
+        return True
+    except Exception:
+        return False
+
+
+def _is_pinky_pose_loose(landmarks):
+    """Tư thế ngón út nới lỏng khi ĐÃ vào ARMED/DRAWING để không bị ngắt nét lúc nghiêng/vẩy tay vẽ."""
     try:
         wrist = landmarks[0]
         d_pinky_tip = math.hypot(landmarks[20].x - wrist.x, landmarks[20].y - wrist.y)
@@ -228,7 +255,7 @@ def _is_pinky_pose(landmarks):
         for tip, pip in ((8, 6), (12, 10), (16, 14)):
             d_tip = math.hypot(landmarks[tip].x - wrist.x, landmarks[tip].y - wrist.y)
             d_pip = math.hypot(landmarks[pip].x - wrist.x, landmarks[pip].y - wrist.y)
-            if d_tip <= d_pip * 1.30:
+            if d_tip <= d_pip * 1.32:
                 curled += 1
         return curled >= 2
     except Exception:
@@ -294,9 +321,9 @@ def _geometric_mark(pts):
     span_y = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
     down_drop = float(np.max(pts[:, 1]) - pts[0, 1])
 
-    # 1. Dấu Nặng: chấm gọn trong vùng nhỏ (không kéo nét dài như Sắc/Huyền/Hỏi/Ngã)
+    # 1. Dấu Nặng: chấm gọn xuống dưới rõ rệt (tránh rung tay nhỏ bị nhận thành dấu Nặng)
     max_span = max(span_x, span_y)
-    if max_span <= 0.75 and (down_drop >= 0.06 or L < 1.20):
+    if max_span <= 0.75 and down_drop >= 0.16:
         # Nếu là nét chéo thẳng đi lên rõ rệt thì vẫn là Sắc, còn lại chấm gọn là Nặng
         if not (straight >= 0.75 and d[1] < -0.15):
             return "NANG", 0.60
@@ -359,7 +386,7 @@ class ToneStrokeRecorder:
         self.last_tip = None
         self.preroll.clear()
 
-    def update(self, now, tip, wrist, scale, pose_now, can_tone, frame42, raw_hands):
+    def update(self, now, tip, wrist, scale, pose_strict, pose_loose, can_tone, frame42, raw_hands):
         speed = 0.0 if self.last_tip is None else \
             math.hypot(tip[0] - self.last_tip[0], tip[1] - self.last_tip[1]) / scale
         self.last_tip = tip
@@ -367,26 +394,14 @@ class ToneStrokeRecorder:
         # ---------------- IDLE ----------------
         if self.state == self.IDLE:
             self.preroll.append((frame42, raw_hands))
-            if can_tone and pose_now:
-                if speed <= ARM_STILL_SPEED:
-                    self.hold += 1
-                    if self.hold >= ARM_HOLD_FRAMES:
-                        self.state = self.ARMED
-                        self.anchor = tip
-                        self.wrist_anchor = wrist
-                        self.armed_time = now
-                        self.gap = 0
-                elif self.hold >= 1:
-                    # Người dùng vừa giơ ngón út đã vẽ ngay -> vào thẳng DRAWING không bị reset về 0
-                    self.state = self.DRAWING
+            if can_tone and pose_strict and speed <= ARM_STILL_SPEED:
+                self.hold += 1
+                if self.hold >= ARM_HOLD_FRAMES:
+                    self.state = self.ARMED
                     self.anchor = tip
                     self.wrist_anchor = wrist
-                    self.draw_start = now
-                    self.frames = [f for f, _ in self.preroll]
-                    self.raws = [r for _, r in self.preroll]
-                    self.path = [tip]
-                    self.scales = [scale]
-                    self.still_since, self.still_count, self.gap = None, 0, 0
+                    self.armed_time = now
+                    self.gap = 0
             else:
                 self.hold = 0
             return None
@@ -397,7 +412,7 @@ class ToneStrokeRecorder:
             if not can_tone:
                 self.reset()
                 return ("cancel", "text")
-            self.gap = 0 if pose_now else self.gap + 1
+            self.gap = 0 if pose_loose else self.gap + 1
             if self.gap > POSE_GAP_MAX:
                 self.reset()
                 return ("cancel", "pose")
@@ -422,7 +437,7 @@ class ToneStrokeRecorder:
         self.raws.append(raw_hands)
         self.path.append(tip)
         self.scales.append(scale)
-        self.gap = 0 if pose_now else self.gap + 1
+        self.gap = 0 if pose_loose else self.gap + 1
 
         w_drift = math.hypot(wrist[0] - self.wrist_anchor[0], wrist[1] - self.wrist_anchor[1]) / scale
         if w_drift > MAX_WRIST_DRIFT:
@@ -950,14 +965,24 @@ class SignLanguageApp(ctk.CTk):
         top3 = " | ".join(f"{self.dyn_cfg.get(k, {}).get('name', k)}: {v*100:.0f}%" for k, v in ranked[:3])
         self.lbl_top3.configure(text=f"Dấu ngón út: {top3}")
 
-        # Phân biệt dấu Nặng (chấm gọn trong vùng nhỏ) với Sắc/Huyền/Hỏi/Ngã (kéo nét rộng)
+        # Phân tích hình học hỗ trợ phân biệt: Nặng (chấm dọc ngắn), Sắc (thẳng), Ngã (lượn sóng), Hỏi (móc cong)
         span_x = float(np.max(pts[:, 0]) - np.min(pts[:, 0])) if len(pts) > 1 else 0.0
         span_y = float(np.max(pts[:, 1]) - np.min(pts[:, 1])) if len(pts) > 1 else 0.0
         down_drop = float(np.max(pts[:, 1]) - pts[0, 1]) if len(pts) > 1 else 0.0
         max_span = max(span_x, span_y)
+        diag = math.hypot(span_x, span_y)
         d_vec = pts[-1] - pts[0] if len(pts) > 1 else np.zeros(2)
         straight = (float(np.linalg.norm(d_vec)) / L) if L > 1e-6 else 0.0
-        is_compact_tap = (max_span <= 0.75) and not (straight >= 0.75 and d_vec[1] < -0.15)
+        waviness = (L / diag) if diag > 1e-6 else 1.0
+        # Dấu Nặng thực sự: nét chấm dọc ngắn, biên độ ngang hẹp (không cướp nét dấu Hỏi có đường đi dài)
+        is_vertical_tap = (
+            L < 0.95
+            and max_span <= 0.55
+            and down_drop >= 0.16
+            and span_x <= max(0.22, 0.60 * span_y)
+        )
+        # Dấu Ngã bị model nhầm sang Sắc: nét lượn sóng dài (waviness >= 1.45 hoặc không thẳng) và NGA có điểm rõ
+        is_wavy_nga = (waviness >= 1.45 or straight < 0.58) and (span_x >= 1.15 * span_y)
 
         if total >= 0.03:
             best, best_p = ranked[0]
@@ -966,10 +991,13 @@ class SignLanguageApp(ctk.CTk):
             share2 = second_p / total
             if DEBUG:
                 print("[TONE-REC] " + " ".join(f"{k}={v:.2f}" for k, v in ranked) +
-                      f" share={share:.2f} share2={share2:.2f} span=({span_x:.2f},{span_y:.2f})")
-            # Nếu nét chấm gọn trong vùng nhỏ (max_span <= 0.75) và không phải nét Sắc đi lên -> ưu tiên Nặng
-            if is_compact_tap and (best in ("HOI", "NANG") or mark_scores.get("NANG", 0.0) >= 0.05):
-                return "NANG", max(best_p, mark_scores.get("NANG", 0.0), 0.55), ""
+                      f" share={share:.2f} share2={share2:.2f} span=({span_x:.2f},{span_y:.2f}) wave={waviness:.2f}")
+            # Chỉ chuyển HOI -> NANG khi thực sự là nét chấm dọc ngắn và HOI không áp đảo mạnh
+            if best == "HOI" and is_vertical_tap and best_p < 0.35 and mark_scores.get("NANG", 0.0) >= 0.05:
+                return "NANG", max(mark_scores.get("NANG", 0.0), 0.55), ""
+            # Chống nhầm dấu Ngã (~) thành dấu Sắc (/): nét Sắc phải thẳng, còn nét lượn sóng ngang là Ngã
+            if best == "SAC" and is_wavy_nga and mark_scores.get("NGA", 0.0) >= 0.12:
+                return "NGA", max(mark_scores.get("NGA", 0.0), 0.55), ""
             # Chấp nhận model nếu đủ tự tin HOẶC áp đảo tuyệt đối trong nhóm 5 dấu thanh (share >= 0.70)
             if (best_p >= 0.08 and share >= 0.38 and (share - share2) >= 0.06) or (
                 best_p >= 0.025 and share >= 0.70 and (share - share2) >= 0.35
@@ -1093,6 +1121,7 @@ class SignLanguageApp(ctk.CTk):
                     and _last_word_has_vowel(live_text)
                 )
                 pinky_pose_now = _is_pinky_pose(hand.landmark) and (not real_two_hands_now)
+                pinky_pose_loose = _is_pinky_pose_loose(hand.landmark) and (not real_two_hands_now)
                 inverted_mn_now = _is_inverted_mn_pose(hand.landmark) and (not real_two_hands_now)
 
                 # --- theo dõi "thả" tư thế ngón út ---
@@ -1120,7 +1149,7 @@ class SignLanguageApp(ctk.CTk):
                     scale = _hand_scale(lm, aspect)
                     tone_event = self.tone_rec.update(
                         now, tip, (wrist_x, wrist_y), scale,
-                        pinky_pose_now, can_tone_eff, frame42, multi_hands
+                        pinky_pose_now, pinky_pose_loose, can_tone_eff, frame42, multi_hands
                     )
                 else:
                     if self.tone_rec.state != ToneStrokeRecorder.IDLE or self.tone_rec.hold:
