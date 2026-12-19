@@ -91,18 +91,18 @@ TONE_GUARD_FRAMES = 8
 MAX_WORD_SEG_FRAMES = 60
 
 # ---------------- Tham số vẽ dấu thanh (đơn vị: "cỡ bàn tay" = dist(cổ tay, khớp 9)) ----------------
-ARM_HOLD_FRAMES = 6        # số khung giữ yên ngón út để vào trạng thái SẴN SÀNG
-ARM_STILL_SPEED = 0.05     # tốc độ đầu ngón út (cỡ tay / khung) coi là "đứng yên" khi chuẩn bị
-ARM_WAIT_SEC = 0.7         # sau khi sẵn sàng mà không vẽ trong thời gian này -> hết hạn (cho phép nhập chữ I/Y)
-DRAW_START_DISP = 0.20     # đầu ngón út dịch tối thiểu để bắt đầu nét vẽ
-STILL_SPEED = 0.035        # tốc độ dưới mức này = ngón út đang dừng
-END_STILL_SEC = 0.45       # dừng liên tục bấy nhiêu giây thì chốt nét vẽ
+ARM_HOLD_FRAMES = 2        # giữ ngón út 2 khung (~0.06s) là vào trạng thái SẴN SÀNG ngay
+ARM_STILL_SPEED = 0.08     # tốc độ đầu ngón út (cỡ tay / khung) coi là "đứng yên" khi chuẩn bị
+ARM_WAIT_SEC = 0.55        # giữ yên ngón út > 0.55s không vẽ -> nhập chữ I tĩnh bình thường
+DRAW_START_DISP = 0.06     # đầu ngón út chỉ cần nhích nhẹ là bắt đầu vẽ quỹ đạo ngay
+STILL_SPEED = 0.028        # cân bằng: chống rung tay kéo dài 4s khi chấm dấu Nặng, vẫn giữ mượt nét Hỏi/Ngã
+END_STILL_SEC = 0.42       # dừng 0.42s thì chốt nét vẽ
 MAX_TONE_SEC = 4.0         # nét vẽ dài nhất
-POSE_GAP_MAX = 6           # số khung được phép mất tư thế ngón út giữa chừng
-MAX_WRIST_DRIFT = 1.2      # cổ tay trôi quá mức này (cỡ tay) -> không phải vẽ bằng ngón út
-TONE_MIN_FRAMES = 10
-TONE_MIN_STROKE = 0.22     # độ dài nét tối thiểu (cỡ tay)
-TONE_PREROLL = 5           # số khung trước lúc bắt đầu vẽ đưa vào chuỗi đặc trưng
+POSE_GAP_MAX = 14          # số khung được phép mất tư thế ngón út giữa chừng khi vẽ nhanh
+MAX_WRIST_DRIFT = 6.0      # cho phép di chuyển cả bàn tay tự nhiên khi vẽ dấu
+TONE_MIN_FRAMES = 6
+TONE_MIN_STROKE = 0.12     # độ dài nét tối thiểu (cỡ tay, phù hợp cho nét chấm dấu Nặng)
+TONE_PREROLL = 6           # số khung trước lúc bắt đầu vẽ đưa vào chuỗi đặc trưng
 RELEASE_FRAMES = 4         # số khung mất tư thế ngón út để coi là đã "thả"
 
 
@@ -221,14 +221,14 @@ def _is_pinky_pose(landmarks):
         wrist = landmarks[0]
         d_pinky_tip = math.hypot(landmarks[20].x - wrist.x, landmarks[20].y - wrist.y)
         d_pinky_pip = math.hypot(landmarks[18].x - wrist.x, landmarks[18].y - wrist.y)
-        if d_pinky_tip <= d_pinky_pip * 1.06:
+        if d_pinky_tip <= d_pinky_pip * 1.02:
             return False
 
         curled = 0
         for tip, pip in ((8, 6), (12, 10), (16, 14)):
             d_tip = math.hypot(landmarks[tip].x - wrist.x, landmarks[tip].y - wrist.y)
             d_pip = math.hypot(landmarks[pip].x - wrist.x, landmarks[pip].y - wrist.y)
-            if d_tip <= d_pip * 1.22:
+            if d_tip <= d_pip * 1.30:
                 curled += 1
         return curled >= 2
     except Exception:
@@ -253,13 +253,32 @@ def _hand_scale(landmarks, aspect):
     return max(s, 0.03)
 
 
+def _resample_path(pts, n_points=16):
+    """Lấy mẫu lại quỹ đạo thành n_points điểm cách đều nhau để khử rung khi đếm số lần đổi chiều."""
+    pts = np.asarray(pts, dtype=np.float64)
+    if len(pts) <= 2:
+        return pts
+    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    cum = np.concatenate(([0.0], np.cumsum(seg_lens)))
+    total = cum[-1]
+    if total < 1e-6:
+        return pts[:1]
+    targets = np.linspace(0.0, total, n_points)
+    out = np.column_stack([
+        np.interp(targets, cum, pts[:, 0]),
+        np.interp(targets, cum, pts[:, 1]),
+    ])
+    return out
+
+
 def _geometric_mark(pts):
     """
-    Dự phòng khi model không cho điểm dấu nào. pts: mảng Nx2 đã chia cho cỡ bàn tay
-    (y hướng xuống). QUY ƯỚC GIẢ ĐỊNH (chỉnh nếu bộ dữ liệu của bạn khác):
-      NẶNG  : nét ngắn chấm xuống     SẮC : nét thẳng đi lên
-      HUYỀN : nét thẳng đi xuống      HỎI : nét cong 1 lần đổi chiều dọc
-      NGÃ   : nét lượn >= 2 lần đổi chiều dọc
+    Phân loại hình học theo đặc trưng nét dấu thanh tiếng Việt (y hướng xuống):
+      NẶNG (.) : nét chấm dọc ngắn, bề ngang hẹp.
+      SẮC  (/) : nét thẳng hướng lên trên.
+      HUYỀN(\) : nét thẳng hướng xuống dưới.
+      NGÃ  (~) : nét lượn sóng theo phương NGANG (rộng ngang hơn cao: span_x > 1.25 * span_y).
+      HỎI  (?) : nét móc cong theo phương DỌC / gần vuông (cao hơn hoặc gần bằng rộng).
     """
     pts = np.asarray(pts, dtype=np.float64)
     if len(pts) < 4:
@@ -271,20 +290,42 @@ def _geometric_mark(pts):
     d = pts[-1] - pts[0]
     straight = float(np.linalg.norm(d)) / L
 
-    if L < 0.7 and d[1] > 0.5 * L:
-        return "NANG", 0.5
-    if straight >= 0.65:
-        return ("SAC" if d[1] < 0 else "HUYEN"), 0.5
+    span_x = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+    span_y = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    down_drop = float(np.max(pts[:, 1]) - pts[0, 1])
 
-    rev, last_sign = 0, 0
-    for dy in diffs[:, 1]:
-        if abs(dy) < 0.01:
+    # 1. Dấu Nặng: chấm gọn trong vùng nhỏ (không kéo nét dài như Sắc/Huyền/Hỏi/Ngã)
+    max_span = max(span_x, span_y)
+    if max_span <= 0.75 and (down_drop >= 0.06 or L < 1.20):
+        # Nếu là nét chéo thẳng đi lên rõ rệt thì vẫn là Sắc, còn lại chấm gọn là Nặng
+        if not (straight >= 0.75 and d[1] < -0.15):
+            return "NANG", 0.60
+
+    # 2. Dấu Sắc / Huyền: nét thẳng
+    if straight >= 0.65:
+        return ("SAC" if d[1] < 0 else "HUYEN"), 0.55
+
+    # 3. Phân biệt Dấu Ngã (~) và Dấu Hỏi (?) trên quỹ đạo đã làm mượt (16 điểm)
+    smooth_pts = _resample_path(pts, n_points=16)
+    s_diffs = np.diff(smooth_pts, axis=0)
+    dy_thr = max(0.03, 0.06 * span_y)
+    rev_y, last_sign = 0, 0
+    for dy in s_diffs[:, 1]:
+        if abs(dy) < dy_thr:
             continue
         sg = 1 if dy > 0 else -1
         if last_sign != 0 and sg != last_sign:
-            rev += 1
+            rev_y += 1
         last_sign = sg
-    return ("NGA" if rev >= 2 else "HOI"), 0.4
+
+    ratio_xy = span_x / max(span_y, 1e-6)
+    # Dấu Ngã (~): lượn sóng ngang rõ rệt (rộng hơn cao đáng kể)
+    if ratio_xy >= 1.35:
+        return "NGA", 0.55
+    if ratio_xy >= 1.15 and rev_y >= 2:
+        return "NGA", 0.50
+    # Dấu Hỏi (?): dáng móc đứng/cong (cao hơn hoặc gần bằng rộng)
+    return "HOI", 0.50
 
 
 class ToneStrokeRecorder:
@@ -326,16 +367,28 @@ class ToneStrokeRecorder:
         # ---------------- IDLE ----------------
         if self.state == self.IDLE:
             self.preroll.append((frame42, raw_hands))
-            if can_tone and pose_now and speed <= ARM_STILL_SPEED:
-                self.hold += 1
+            if can_tone and pose_now:
+                if speed <= ARM_STILL_SPEED:
+                    self.hold += 1
+                    if self.hold >= ARM_HOLD_FRAMES:
+                        self.state = self.ARMED
+                        self.anchor = tip
+                        self.wrist_anchor = wrist
+                        self.armed_time = now
+                        self.gap = 0
+                elif self.hold >= 1:
+                    # Người dùng vừa giơ ngón út đã vẽ ngay -> vào thẳng DRAWING không bị reset về 0
+                    self.state = self.DRAWING
+                    self.anchor = tip
+                    self.wrist_anchor = wrist
+                    self.draw_start = now
+                    self.frames = [f for f, _ in self.preroll]
+                    self.raws = [r for _, r in self.preroll]
+                    self.path = [tip]
+                    self.scales = [scale]
+                    self.still_since, self.still_count, self.gap = None, 0, 0
             else:
                 self.hold = 0
-            if self.hold >= ARM_HOLD_FRAMES:
-                self.state = self.ARMED
-                self.anchor = tip
-                self.wrist_anchor = wrist
-                self.armed_time = now
-                self.gap = 0
             return None
 
         # ---------------- ARMED ----------------
@@ -350,19 +403,15 @@ class ToneStrokeRecorder:
                 return ("cancel", "pose")
 
             tip_disp = math.hypot(tip[0] - self.anchor[0], tip[1] - self.anchor[1]) / scale
-            w_disp = math.hypot(wrist[0] - self.wrist_anchor[0], wrist[1] - self.wrist_anchor[1]) / scale
             if tip_disp >= DRAW_START_DISP:
-                if w_disp <= 0.6 * tip_disp:
-                    self.state = self.DRAWING
-                    self.draw_start = now
-                    self.frames = [f for f, _ in self.preroll]
-                    self.raws = [r for _, r in self.preroll]
-                    self.path = [self.anchor, tip]
-                    self.scales = [scale, scale]
-                    self.still_since, self.still_count, self.gap = None, 0, 0
-                    return None
-                self.reset()
-                return ("cancel", "wrist")
+                self.state = self.DRAWING
+                self.draw_start = now
+                self.frames = [f for f, _ in self.preroll]
+                self.raws = [r for _, r in self.preroll]
+                self.path = [self.anchor, tip]
+                self.scales = [scale, scale]
+                self.still_since, self.still_count, self.gap = None, 0, 0
+                return None
             if now - self.armed_time > ARM_WAIT_SEC:
                 self.reset()
                 return ("expired",)
@@ -901,6 +950,15 @@ class SignLanguageApp(ctk.CTk):
         top3 = " | ".join(f"{self.dyn_cfg.get(k, {}).get('name', k)}: {v*100:.0f}%" for k, v in ranked[:3])
         self.lbl_top3.configure(text=f"Dấu ngón út: {top3}")
 
+        # Phân biệt dấu Nặng (chấm gọn trong vùng nhỏ) với Sắc/Huyền/Hỏi/Ngã (kéo nét rộng)
+        span_x = float(np.max(pts[:, 0]) - np.min(pts[:, 0])) if len(pts) > 1 else 0.0
+        span_y = float(np.max(pts[:, 1]) - np.min(pts[:, 1])) if len(pts) > 1 else 0.0
+        down_drop = float(np.max(pts[:, 1]) - pts[0, 1]) if len(pts) > 1 else 0.0
+        max_span = max(span_x, span_y)
+        d_vec = pts[-1] - pts[0] if len(pts) > 1 else np.zeros(2)
+        straight = (float(np.linalg.norm(d_vec)) / L) if L > 1e-6 else 0.0
+        is_compact_tap = (max_span <= 0.75) and not (straight >= 0.75 and d_vec[1] < -0.15)
+
         if total >= 0.03:
             best, best_p = ranked[0]
             second_p = ranked[1][1]
@@ -908,10 +966,16 @@ class SignLanguageApp(ctk.CTk):
             share2 = second_p / total
             if DEBUG:
                 print("[TONE-REC] " + " ".join(f"{k}={v:.2f}" for k, v in ranked) +
-                      f" share={share:.2f} share2={share2:.2f}")
-            if best_p >= 0.10 and share >= 0.40 and (share - share2) >= 0.08:
+                      f" share={share:.2f} share2={share2:.2f} span=({span_x:.2f},{span_y:.2f})")
+            # Nếu nét chấm gọn trong vùng nhỏ (max_span <= 0.75) và không phải nét Sắc đi lên -> ưu tiên Nặng
+            if is_compact_tap and (best in ("HOI", "NANG") or mark_scores.get("NANG", 0.0) >= 0.05):
+                return "NANG", max(best_p, mark_scores.get("NANG", 0.0), 0.55), ""
+            # Chấp nhận model nếu đủ tự tin HOẶC áp đảo tuyệt đối trong nhóm 5 dấu thanh (share >= 0.70)
+            if (best_p >= 0.08 and share >= 0.38 and (share - share2) >= 0.06) or (
+                best_p >= 0.025 and share >= 0.70 and (share - share2) >= 0.35
+            ):
                 return best, best_p, ""
-            return None, 0.0, "Nét vẽ ngón út chưa rõ, hãy vẽ lại dấu..."
+            # Không return None sớm: rơi xuống kiểm tra hình học dự phòng
 
         geo, gconf = _geometric_mark(pts)
         if DEBUG:
@@ -1488,13 +1552,19 @@ class SignLanguageApp(ctk.CTk):
             self.lbl_action.configure(text=action_text)
             self.progress_bar.set(progress_val)
 
+            # Vẽ chấm định vị đầu ngón út khi SẴN SÀNG (ARMED) để người dùng thấy ngay
+            if hand is not None and self.tone_rec.state == ToneStrokeRecorder.ARMED:
+                px_tip = int(hand.landmark[20].x * w)
+                py_tip = int(hand.landmark[20].y * h)
+                cv2.circle(frame, (px_tip, py_tip), 8, (0, 255, 255), -1, cv2.LINE_AA)
+
             # Vẽ vệt đường đi của ngón út lên video
             if len(self.trail) >= 2 and now < self.trail_until:
                 pts_px = np.array(
                     [[int(px / aspect * w), int(py * h)] for px, py in self.trail], dtype=np.int32
                 ).reshape((-1, 1, 2))
-                cv2.polylines(frame, [pts_px], False, (0, 229, 255), 3, cv2.LINE_AA)
-                cv2.circle(frame, tuple(pts_px[-1][0]), 6, (0, 200, 0), -1, cv2.LINE_AA)
+                cv2.polylines(frame, [pts_px], False, (0, 229, 255), 4, cv2.LINE_AA)
+                cv2.circle(frame, tuple(pts_px[-1][0]), 7, (0, 220, 0), -1, cv2.LINE_AA)
 
             img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             img = cv2.resize(img, (710, 532))
