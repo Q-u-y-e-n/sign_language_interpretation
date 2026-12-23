@@ -82,6 +82,10 @@ EQUIV_PAIRS = [
 ]
 
 MARK_LABELS = {'SAC', 'HUYEN', 'HOI', 'NGA', 'NANG'}
+# Quy tắc ghép tắt ký hiệu tĩnh + dấu thanh -> từ hoàn chỉnh
+TONE_SHORTHAND_RULES = {
+    ("H", "NANG"): "Hẹn",
+}
 ALL_VIET_VOWELS = set("AĂÂEÊIOÔƠUƯYÁẮẤÉẾÍÓỐỚÚỨÝÀẰẦÈỀÌÒỒỜÙỪỲẢẲẨẺỂỈỎỔỞỦỬỶÃẴẪẼỄĨÕỖỠŨỮỸẠẶẬẸỆỊỌỘỢỤỰỴ")
 DROP_HAND_SPACE_DELAY = 0.95
 REPEAT_NUM_COOLDOWN = 0.95
@@ -95,8 +99,8 @@ ARM_HOLD_FRAMES = 3        # giữ ngón út ~0.1s là hiện chấm vàng SẴN
 ARM_STILL_SPEED = 0.07     # cho phép tay hơi rung nhẹ lúc giữ ngón út chuẩn bị vẽ
 ARM_WAIT_SEC = 1.1         # sau khi hiện chấm vàng có 1.1s để bắt đầu vẽ; đứng yên lâu hơn -> nhập chữ I
 DRAW_START_DISP = 0.09     # từ chấm vàng chỉ cần di chuyển nhẹ là vào DRAWING ngay
-STILL_SPEED = 0.028        # cân bằng: chống rung tay kéo dài 4s khi chấm dấu Nặng, vẫn giữ mượt nét Hỏi/Ngã
-END_STILL_SEC = 0.42       # dừng 0.42s thì chốt nét vẽ
+STILL_SPEED = 0.020        # hạ ngưỡng đứng yên để không bị ngắt nét giữa chừng khi vẽ chậm hoặc cua góc
+END_STILL_SEC = 0.55       # dừng hẳn 0.55s mới chốt để không bị ngắt sớm khi vẽ dấu Ngã/Hỏi
 MAX_TONE_SEC = 4.0         # nét vẽ dài nhất
 POSE_GAP_MAX = 14          # số khung được phép mất tư thế ngón út giữa chừng khi vẽ nhanh
 MAX_WRIST_DRIFT = 6.0      # cho phép di chuyển cả bàn tay tự nhiên khi vẽ dấu
@@ -190,6 +194,18 @@ def _fallback_apply_mark(text, label):
 def apply_dynamic(label, text, dyn_cfg):
     kind = dynamic_kind(label, dyn_cfg)
     if kind == "mark":
+        s = str(text)
+        stripped = s.rstrip()
+        if stripped:
+            trailing = s[len(stripped):]
+            start = stripped.rfind(" ") + 1
+            head, last_word = stripped[:start], stripped[start:]
+            shorthand = TONE_SHORTHAND_RULES.get((last_word.upper(), str(label).upper()))
+            if shorthand is not None:
+                new_text = head + shorthand + trailing
+                if DEBUG:
+                    print(f"[MARK-RULE] {last_word} + {label}: '{text}' -> '{new_text}'")
+                return new_text
         try:
             new_text = apply_mark_to_text(text, label)
         except Exception as ex:
@@ -213,6 +229,17 @@ def _last_word_has_vowel(text):
         return False
     last_word = s.split()[-1].upper()
     return any(ch in ALL_VIET_VOWELS for ch in last_word)
+
+
+def _last_word_can_take_tone(text):
+    """Cho phép vẽ dấu nếu từ cuối có nguyên âm HOẶC nằm trong quy tắc ghép tắt (vd: H + NANG -> Hẹn)."""
+    s = str(text).strip()
+    if not s:
+        return False
+    last_word = s.split()[-1].upper()
+    if any(last_word == w for w, _ in TONE_SHORTHAND_RULES):
+        return True
+    return _last_word_has_vowel(text)
 
 
 def _is_pinky_pose(landmarks):
@@ -809,7 +836,7 @@ class SignLanguageApp(ctk.CTk):
             self.current_text = self.current_text[:-1]
             self.last_token_was_word = False
             self.awaiting_post_word_shift = False
-            self.active_spelled_word = _last_word_has_vowel(self.current_text)
+            self.active_spelled_word = _last_word_can_take_tone(self.current_text)
             self.update_textbox()
 
     def action_clear(self):
@@ -981,8 +1008,9 @@ class SignLanguageApp(ctk.CTk):
             and down_drop >= 0.16
             and span_x <= max(0.22, 0.60 * span_y)
         )
-        # Dấu Ngã bị model nhầm sang Sắc: nét lượn sóng dài (waviness >= 1.45 hoặc không thẳng) và NGA có điểm rõ
+        # Dấu Ngã bị model nhầm sang Sắc: nét lượn sóng ngang rõ (dấu Sắc thật luôn thẳng với wave ~ 1.0–1.15)
         is_wavy_nga = (waviness >= 1.45 or straight < 0.58) and (span_x >= 1.15 * span_y)
+        is_strong_wavy_nga = (waviness >= 1.65) and (span_x >= 1.25 * span_y)
 
         if total >= 0.03:
             best, best_p = ranked[0]
@@ -996,7 +1024,9 @@ class SignLanguageApp(ctk.CTk):
             if best == "HOI" and is_vertical_tap and best_p < 0.35 and mark_scores.get("NANG", 0.0) >= 0.05:
                 return "NANG", max(mark_scores.get("NANG", 0.0), 0.55), ""
             # Chống nhầm dấu Ngã (~) thành dấu Sắc (/): nét Sắc phải thẳng, còn nét lượn sóng ngang là Ngã
-            if best == "SAC" and is_wavy_nga and mark_scores.get("NGA", 0.0) >= 0.12:
+            if best == "SAC" and (
+                is_strong_wavy_nga or (is_wavy_nga and mark_scores.get("NGA", 0.0) >= 0.08)
+            ):
                 return "NGA", max(mark_scores.get("NGA", 0.0), 0.55), ""
             # Chấp nhận model nếu đủ tự tin HOẶC áp đảo tuyệt đối trong nhóm 5 dấu thanh (share >= 0.70)
             if (best_p >= 0.08 and share >= 0.38 and (share - share2) >= 0.06) or (
@@ -1014,13 +1044,21 @@ class SignLanguageApp(ctk.CTk):
 
     def _apply_tone_result(self, label, conf, now):
         self.current_text = self.txt_result.get("1.0", "end-1c")
+        prev_last = (self.current_text.strip().split() or [''])[-1].upper()
+        is_shorthand = (prev_last, str(label).upper()) in TONE_SHORTHAND_RULES
         self.current_text = apply_dynamic(label, self.current_text, self.dyn_cfg)
         self.update_textbox()
         name = self.dyn_cfg.get(label, {}).get("name", label)
         last_word = (self.current_text.strip().split() or [''])[-1]
-        msg = f"Đã bỏ dấu: {name} ({conf*100:.0f}%) → {last_word}"
+        if is_shorthand:
+            msg = f"Đã dịch quy tắc: {prev_last} + {name} ({conf*100:.0f}%) → {last_word}"
+            self.active_spelled_word = False
+            self.last_token_was_word = True
+            self.spelling_lock = False
+        else:
+            msg = f"Đã bỏ dấu: {name} ({conf*100:.0f}%) → {last_word}"
+            self.spelling_lock = True
         self.freeze_static_timer = 14
-        self.spelling_lock = True
         self.post_static_tone_guard = TONE_GUARD_FRAMES
         self.last_static_time = now
         self.last_added_dynamic = label
@@ -1118,7 +1156,7 @@ class SignLanguageApp(ctk.CTk):
                     self.active_spelled_word
                     and (not self.last_token_was_word)
                     and (self.post_static_tone_guard == 0)
-                    and _last_word_has_vowel(live_text)
+                    and _last_word_can_take_tone(live_text)
                 )
                 pinky_pose_now = _is_pinky_pose(hand.landmark) and (not real_two_hands_now)
                 pinky_pose_loose = _is_pinky_pose_loose(hand.landmark) and (not real_two_hands_now)
@@ -1133,6 +1171,24 @@ class SignLanguageApp(ctk.CTk):
                         self.tone_need_release = False
                         self.block_static_until_release = False
 
+                # Kiểm tra nhanh xem tư thế hiện tại có phải DAU_MOC (tĩnh) không để tránh bị ToneStrokeRecorder cướp quyền
+                is_dau_moc_pose = False
+                if (
+                    self.input_mode == "ALPHA"
+                    and pinky_pose_now
+                    and self.tone_rec.state != ToneStrokeRecorder.DRAWING
+                    and self.static_model is not None
+                    and not real_two_hands_now
+                ):
+                    try:
+                        _vec = extract_and_normalize_landmarks(multi_hands)
+                        _proba = self.static_model.predict_proba([_vec[:self.expected_dim]])[0]
+                        _top_i = int(np.argmax(_proba))
+                        if self.classes[_top_i].strip().upper() == "DAU_MOC" and float(_proba[_top_i]) >= 0.40:
+                            is_dau_moc_pose = True
+                    except Exception:
+                        pass
+
                 # =========================================================
                 # TẦNG 0: GHI NÉT VẼ DẤU THANH (ĐỘC LẬP VỚI MotionSegmenter)
                 # =========================================================
@@ -1140,6 +1196,7 @@ class SignLanguageApp(ctk.CTk):
                     self.input_mode == "ALPHA"
                     and not real_two_hands_now
                     and not inverted_mn_now
+                    and not is_dau_moc_pose
                 )
                 can_tone_eff = can_tone_now and (not self.tone_need_release) and tone_possible
 
@@ -1289,7 +1346,7 @@ class SignLanguageApp(ctk.CTk):
                     is_noise_or_drop = False
                     if traj is not None:
                         is_pinky_pt = hand_meta.get("is_pinky_pointing", False) if hand_meta else False
-                        tiny_motion = (traj["w_disp"] < 0.022) and (traj["p_disp"] < 0.024) and (traj["i_disp"] < 0.024)
+                        tiny_motion = (traj["w_disp"] < 0.014) and (traj["p_disp"] < 0.016) and (traj["i_disp"] < 0.016)
                         is_hand_dropping = (traj["w_dy"] > 0.16) and (traj["end_y"] > 0.88) and not is_pinky_pt
                         hands_touching = bool(had_two_hands and hand_meta and hand_meta.get("min_idx_dist", 1.0) < 0.14)
                         if (tiny_motion and not hands_touching) or is_hand_dropping:
@@ -1363,7 +1420,10 @@ class SignLanguageApp(ctk.CTk):
                                     w_disp = traj["w_disp"] if traj is not None else 0.0
                                     i_disp = traj["i_disp"] if traj is not None else 0.0
 
-                                    if label in ("TOI_1", "BAN", "HANH_PHUC"):
+                                    if label == "TOI_1":
+                                        if seg_len >= 4 and (w_disp >= 0.015 or i_disp >= 0.018) and conf >= 0.28:
+                                            is_valid = True
+                                    elif label in ("BAN", "HANH_PHUC"):
                                         if seg_len >= 4 and (w_disp >= 0.024 or i_disp >= 0.030) and conf >= 0.30:
                                             is_valid = True
                                     elif self.spelling_lock:

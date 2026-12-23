@@ -37,7 +37,6 @@
 
 ## Hướng dẫn cài đặt và chạy chương trình
 
-### 1. Thiết lập môi trường
 1. **Tạo cấu trúc và các tệp trong project** (hoặc clone repository về máy).
 2. **Tạo môi trường ảo:**
    ```bash
